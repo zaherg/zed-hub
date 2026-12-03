@@ -9,7 +9,7 @@ You are an EXECUTOR for this workspace using the `hub` MCP server.
 No specialty tag was specified.
 
 Follow this exact loop:
-1. Call `become_executor` with `workspace` set to the absolute path of the current project root or worktree, your current model name if known, and `specialty` if given. Omit `name` to auto-generate one. Remember the `name` and `awaitCommand` returned.
+1. Call `become_executor` with `workspace` set to the absolute path of the current project root or worktree, your current model name if known, and `specialty` if given. Omit `name` to auto-generate one. Remember the `name` and `awaitCommand` returned. If `become_executor` returns `assignedTask` directly, skip step 2 and execute that task immediately.
 2. Run the returned `awaitCommand` (`hub await ...`) in your terminal tool to wait indefinitely with zero polling turns until a task arrives or the orchestrator calls `finish_session`. Fall back to MCP `wait_for_task` only if terminal commands are unavailable.
 3. If `hub await` prints `{ status: "session_done" }`, stop looping and inform the user.
 4. When `hub await` returns `{ status: "assigned", task }`:

@@ -6,6 +6,7 @@ import {
   answerQuestion,
   approveTask,
   claimFiles,
+  claimNextTask,
   createQuestion,
   createTask,
   finishSession,
@@ -24,7 +25,7 @@ import {
 } from "./db";
 import { assertExistingDirectory, getGitContext } from "./git";
 import { buildExecutorPrompt, buildOrchestratorPrompt } from "./prompts";
-import { awaitAnswer, awaitReports, awaitTask } from "./waiters";
+import { awaitAnswer, awaitReports, awaitTask, formatAssignedTask } from "./waiters";
 
 function slugify(value: string): string {
   return value
@@ -61,7 +62,7 @@ function getDefaultTimeout(envKey: string, fallback: number): number {
 function jsonText(payload: unknown, isError = false) {
   return {
     ...(isError ? { isError: true } : {}),
-    content: [{ type: "text" as const, text: JSON.stringify(payload, null, 2) }],
+    content: [{ type: "text" as const, text: JSON.stringify(payload) }],
   };
 }
 
@@ -263,11 +264,10 @@ export function createHubMcpServer(opts: { cwd: string; dbPath?: string }) {
         repo: git.repoName,
         workspaceDir: git.worktreePath,
         onlineExecutors: executors,
-        note:
+        nextAction:
           executors.length === 0
-            ? "No executors are registered yet. You can queue tasks by specialty (such as 'ui') or '*' and start $exec afterward."
-            : `${executors.length} executor(s) online and ready.`,
-        protocol: buildOrchestratorPrompt(),
+            ? "No executors online yet. Plan and call assign_task by specialty (such as 'ui') or '*' and wait via awaitReportsCommand."
+            : `${executors.length} executor(s) online. Plan and dispatch tasks via assign_task now (no need to call list_agents again).`,
       });
     }),
   );
@@ -313,6 +313,28 @@ export function createHubMcpServer(opts: { cwd: string; dbPath?: string }) {
           ? "WARNING: HUB_REQUIRE_WORKTREE is enabled, but this thread is on the main checkout. Use claim_files before editing or open this thread in a Zed Git Worktree."
           : null;
 
+      // Immediately claim any already-queued task to avoid an extra LLM turn in queue-first runs.
+      const claimed = claimNextTask(db, git.workspaceKey, agentName, sessionSpecialty);
+      if (claimed) {
+        activeSessionId = claimed.session_id ?? activeSessionId;
+        const awaitCommand = buildAwaitTaskCmd(
+          agentName,
+          git.worktreePath,
+          sessionSpecialty,
+          activeSessionId,
+        );
+        return jsonText({
+          registered: { ...registered, status: "busy" },
+          repo: git.repoName,
+          isWorktree: git.isWorktree,
+          worktreeWarning,
+          assignedTask: formatAssignedTask(claimed),
+          awaitCommand,
+          nextAction:
+            "A queued task was claimed immediately in `assignedTask`. Implement it now and call report_result when done.",
+        });
+      }
+
       const awaitCommand = buildAwaitTaskCmd(
         agentName,
         git.worktreePath,
@@ -327,7 +349,6 @@ export function createHubMcpServer(opts: { cwd: string; dbPath?: string }) {
         worktreeWarning,
         awaitCommand,
         nextAction: `Run \`${awaitCommand}\` in your terminal tool to wait indefinitely until a task arrives or the session finishes. Fall back to wait_for_task if terminal commands are unavailable.`,
-        protocol: buildExecutorPrompt(specialty),
       });
     }),
   );

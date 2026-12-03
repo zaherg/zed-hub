@@ -886,4 +886,49 @@ describe("end-to-end MCP orchestrator + 2 parallel executors", () => {
       await Promise.allSettled([orch.close(), exec1.close(), exec2.close()]);
     }
   });
+
+  test("queue-first auto-claim: become_executor claims matching queued task immediately without extra wait turn", async () => {
+    const repoDir = makeTempDir("hub-autoclaim-");
+    const dbPath = join(repoDir, "hub.db");
+
+    const orch = await connectClient("antigravity", repoDir, dbPath);
+    const exec = await connectClient("deepseek", repoDir, dbPath);
+
+    try {
+      await orch.callTool({ name: "become_orchestrator", arguments: { workspace: repoDir } });
+      const t = parseToolJson(
+        await orch.callTool({
+          name: "assign_task",
+          arguments: { assignee: "ui", title: "Polish header", instructions: "Tighten spacing", workspace: repoDir },
+        }),
+      );
+
+      // Executor joins after task was already queued -> claimed in 1 turn!
+      const reg = parseToolJson(
+        await exec.callTool({
+          name: "become_executor",
+          arguments: { model: "deepseek-flash", specialty: "ui", workspace: repoDir },
+        }),
+      );
+      expect(reg.assignedTask.id).toBe(t.taskId);
+      expect(reg.registered.status).toBe("busy");
+
+      // Executor can immediately report_result without ever calling wait_for_task or hub await
+      const rep = parseToolJson(
+        await exec.callTool({
+          name: "report_result",
+          arguments: {
+            taskId: t.taskId,
+            name: reg.registered.name,
+            status: "completed",
+            summary: "Header spacing tightened",
+            workspace: repoDir,
+          },
+        }),
+      );
+      expect(rep.status).toBe("completed");
+    } finally {
+      await Promise.allSettled([orch.close(), exec.close()]);
+    }
+  });
 });

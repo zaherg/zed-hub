@@ -18,6 +18,50 @@ Hub coordinates multiple official Zed Agent Panel and ACP threads through one lo
                   Shared SQLite WAL database (no daemon)
 ```
 
+## Why Hub uses two sessions
+
+A Zed agent thread runs one session on one model. Hub splits work across at least two Zed threads: one `$orch` orchestrator session and one or more `$exec` executor sessions.
+
+Hub uses separate sessions for four reasons:
+
+- **Separate models per role.** Each Zed thread uses the provider and model selected in the Zed UI. Assign a reasoning model such as Gemini 4 Neon to the `$orch` session for planning and review. Put faster or lower-cost models such as Gemini 4 Hydrogen or DeepSeek-Flash in `$exec` sessions for code edits and tests. You can also mix external ACP agents and Zed's built-in agent in the same workspace.
+- **Zed stays the sole ACP client.** Hub does not spawn model processes, proxy API keys, or act as an ACP client. Each session remains a standard Zed thread. Zed manages authentication, subscriptions, tool approvals, diff views, and thread transcripts for every agent.
+- **Separate context windows.** Plans, task state, and review notes stay in the `$orch` session. File reads, compiler errors, and test output stay inside each `$exec` session.
+- **Independent review and isolated worktrees.** Each `$exec` session can run in its own Zed Git worktree so parallel edits do not collide. After an executor reports a result, `$orch` inspects the diff and test output in a separate context. If the diff fails review, `$orch` calls `request_changes` to send concrete fixes back to the executor.
+
+## When to use Hub
+
+Hub adds coordination overhead. Use Hub when separate roles or parallel worktrees save more time and context than opening extra threads costs.
+
+Use Hub in these cases:
+
+- You want to pair a reasoning model in `$orch` with faster or lower-cost models in `$exec`.
+- Your task splits into independent subtasks with clear file boundaries across Zed Git worktrees.
+- You need a separate thread to inspect diffs and request revisions through `request_changes` before you merge.
+- Your workflow combines different agents in Zed, such as `antigravity-acp` and Zed's built-in agent, under your existing Zed subscriptions.
+
+Do not use Hub in these cases:
+
+- The task is small, touches one or two files, or finishes in a few turns inside one thread. Extra threads and review handoffs take more time than a direct edit.
+- Every subtask edits the same files. Parallel executors wait on `claim_files` locks or create Git merge conflicts.
+- You want to explore a codebase or steer edits step by step in one interactive thread.
+- Your agent has built-in subagents that already support the models and providers you need in one thread.
+
+### When to use the Zed Dev Extension
+
+Hub ships as both a standalone `hub` binary and an optional Zed Dev Extension defined in `extension.toml`. You do not need the Zed Dev Extension to use Hub.
+
+Install the Zed Dev Extension when you use Zed's built-in agent and want either of these features:
+
+- The `/orch` and `/exec` slash commands, with specialty completions on `/exec` for `backend`, `frontend`, `tests`, and `review`.
+- Zed's MCP settings UI for `binary_path`, `poll_timeout_seconds`, `require_worktree`, and `db_path`, without a manual `"hub"` entry in `~/.config/zed/settings.json`.
+
+Skip the Zed Dev Extension in these cases:
+
+- You run external ACP threads such as `antigravity-acp`. Zed forwards only manual `context_servers` entries from `~/.config/zed/settings.json` to external ACP threads, not extension-only MCP servers. External ACP threads also reject extension slash commands and use the `$orch` and `$exec` skills instead.
+- You keep a manual `"hub"` entry in `~/.config/zed/settings.json`. That manual entry overrides the extension ID, so the extension's MCP settings UI has no effect.
+- You do not want to install the Rust `wasm32-wasip1` target. The compiled `hub` binary and the `$orch` and `$exec` skills work without the extension.
+
 ## Requirements
 
 - [Zed](https://zed.dev/)
@@ -47,7 +91,7 @@ To install skills inside one repository instead of globally, pass `--workspace`:
 ./server/dist/hub install-skills --workspace /path/to/repo
 ```
 
-3. Register `hub` in `~/.config/zed/settings.json`. Zed forwards `context_servers` entries declared in `settings.json` to external ACP threads, whereas extension-only MCP servers appear only in Zed's native agent. Replace `/path/to/zed-hub` with your clone path.
+3. Register `hub` in `~/.config/zed/settings.json`. Zed forwards `context_servers` entries declared in `settings.json` to external ACP threads, whereas extension-only MCP servers appear only in Zed's built-in agent. Replace `/path/to/zed-hub` with your clone path.
 
 ```json
 {

@@ -12,7 +12,6 @@ import {
   resetWorkspace,
 } from "./db";
 import { assertExistingDirectory, getGitContext } from "./git";
-import { runMcpStdioServer } from "./mcp";
 import { buildExecutorPrompt, buildOrchestratorPrompt } from "./prompts";
 import { awaitAnswer, awaitReports, awaitTask } from "./waiters";
 
@@ -203,9 +202,11 @@ async function main() {
   const all = flags.booleans.has("--all");
 
   switch (cmd) {
-    case "mcp":
+    case "mcp": {
+      const { runMcpStdioServer } = await import("./mcp");
       await runMcpStdioServer({ cwd, dbPath });
       break;
+    }
 
     case "await": {
       const name = flags.values.get("--name");
