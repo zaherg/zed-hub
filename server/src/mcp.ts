@@ -4,6 +4,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import {
   answerQuestion,
+  approveTask,
   claimFiles,
   claimNextTask,
   createQuestion,
@@ -17,6 +18,7 @@ import {
   openHubDb,
   releaseFiles,
   reportTask,
+  requestTaskChanges,
   setSessionStatus,
   touchAgent,
   upsertAgent,
@@ -424,6 +426,8 @@ export function createHubMcpServer(opts: { cwd: string; dbPath?: string }) {
                       id: task.id,
                       title: task.title,
                       instructions: task.instructions,
+                      revision: task.revision,
+                      reviewFeedback: task.review_feedback,
                       files: task.files_json ? JSON.parse(task.files_json) : [],
                       assignedBy: task.assigned_by,
                     },
@@ -686,6 +690,113 @@ export function createHubMcpServer(opts: { cwd: string; dbPath?: string }) {
   );
 
   server.tool(
+    "request_changes",
+    "Orchestrator rejects/reviews a completed task and sends specific requested changes back to the executor to fix (increments revision and wakes the executor immediately)",
+    {
+      taskId: z.string().describe("Task ID to send back for revision"),
+      feedback: z
+        .string()
+        .describe("Concrete, actionable list of review findings and required fixes"),
+      files: z
+        .array(z.string())
+        .optional()
+        .describe("Optional updated list of files to modify"),
+      assignee: z
+        .string()
+        .optional()
+        .describe("Optional override if reassigning to a different executor; defaults to original executor"),
+      workspace: z.string().optional().describe("Optional absolute path to the project/repo root"),
+    },
+    async ({ taskId, feedback, files, assignee, workspace }) => {
+      const git = getGitContext(await resolveProjectDir(workspace));
+      setSessionStatus(db, git.workspaceKey, "active", null);
+      const updated = requestTaskChanges(db, {
+        workspace: git.workspaceKey,
+        taskId,
+        feedback,
+        files,
+        assignee,
+      });
+
+      if (!updated) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: `Task not found in this workspace: ${taskId}` }],
+        };
+      }
+
+      const awaitReportsCommand = formatHubCommand(
+        "await-reports",
+        ["--tasks", updated.id, "--cwd", git.worktreePath],
+        opts.dbPath,
+      );
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              {
+                taskId: updated.id,
+                assignee: updated.assignee,
+                status: updated.status,
+                revision: updated.revision,
+                awaitReportsCommand,
+                nextAction: `Run \`${awaitReportsCommand}\` to wait indefinitely with zero tokens until the executor submits revision ${updated.revision}.`,
+              },
+              null,
+              2,
+            ),
+          },
+        ],
+      };
+    },
+  );
+
+  server.tool(
+    "approve_task",
+    "Orchestrator approves a task after reviewing its diff, code quality, and test results",
+    {
+      taskId: z.string(),
+      notes: z.string().optional().describe("Optional review approval notes"),
+      workspace: z.string().optional().describe("Optional absolute path to the project/repo root"),
+    },
+    async ({ taskId, notes, workspace }) => {
+      const git = getGitContext(await resolveProjectDir(workspace));
+      const updated = approveTask(db, {
+        workspace: git.workspaceKey,
+        taskId,
+        notes,
+      });
+
+      if (!updated) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: `Task not found in this workspace: ${taskId}` }],
+        };
+      }
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              {
+                taskId: updated.id,
+                assignee: updated.assignee,
+                status: updated.status,
+                revision: updated.revision,
+              },
+              null,
+              2,
+            ),
+          },
+        ],
+      };
+    },
+  );
+
+  server.tool(
     "finish_session",
     "Orchestrator signals that all work is complete so any waiting executor threads exit cleanly",
     {
@@ -730,6 +841,7 @@ export function createHubMcpServer(opts: { cwd: string; dbPath?: string }) {
           assignee: r.assignee,
           title: r.title,
           status: r.status,
+          revision: r.revision,
           report: r.report_json ? JSON.parse(r.report_json) : null,
         }));
 
@@ -760,7 +872,7 @@ export function createHubMcpServer(opts: { cwd: string; dbPath?: string }) {
         const rows = getTasksByIds(db, git.workspaceKey, taskIds);
         const allDone =
           rows.length === taskIds.length &&
-          rows.every((r) => r.status === "completed" || r.status === "failed");
+          rows.every((r) => r.status === "completed" || r.status === "failed" || r.status === "approved");
 
         if (allDone) {
           return {

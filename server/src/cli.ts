@@ -63,8 +63,9 @@ function renderStatus(cwd: string, all: boolean, dbPath?: string): string {
     lines.push("  (no tasks)");
   } else {
     for (const t of tasks) {
+      const rev = t.revision > 1 ? ` [r${t.revision}]` : "";
       lines.push(
-        `  ${t.id.padEnd(14)} ${t.assignee.padEnd(24)} ${t.status.padEnd(12)} ${t.title}`,
+        `  ${t.id.padEnd(14)} ${t.assignee.padEnd(24)} ${t.status.padEnd(12)} ${t.title}${rev}`,
       );
     }
   }
@@ -173,6 +174,8 @@ async function runAwaitTask(args: string[], cwd: string, dbPath?: string) {
               id: task.id,
               title: task.title,
               instructions: task.instructions,
+              revision: task.revision,
+              reviewFeedback: task.review_feedback,
               files: task.files_json ? JSON.parse(task.files_json) : [],
               assignedBy: task.assigned_by,
             },
@@ -244,6 +247,7 @@ async function runAwaitReports(args: string[], cwd: string, dbPath?: string) {
       assignee: r.assignee,
       title: r.title,
       status: r.status,
+      revision: r.revision,
       report: r.report_json ? JSON.parse(r.report_json) : null,
     }));
 
@@ -275,7 +279,8 @@ async function runAwaitReports(args: string[], cwd: string, dbPath?: string) {
     }
 
     const rows = getTasksByIds(db, git.workspaceKey, taskIds);
-    const isFinished = (r: { status: string }) => r.status === "completed" || r.status === "failed";
+    const isFinished = (r: { status: string }) =>
+      r.status === "completed" || r.status === "failed" || r.status === "approved";
     const ready = anyMode
       ? rows.some(isFinished)
       : rows.length === taskIds.length && rows.every(isFinished);

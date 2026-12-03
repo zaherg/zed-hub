@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 
 export type AgentRole = "orchestrator" | "executor";
 export type AgentStatus = "idle" | "busy";
-export type TaskStatus = "queued" | "in_progress" | "completed" | "failed";
+export type TaskStatus = "queued" | "in_progress" | "completed" | "failed" | "approved";
 
 export interface AgentRow {
   workspace: string;
@@ -30,6 +30,8 @@ export interface TaskRow {
   files_json: string | null;
   status: TaskStatus;
   report_json: string | null;
+  revision: number;
+  review_feedback: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -98,6 +100,8 @@ export function openHubDb(dbPath = process.env.HUB_DB_PATH || DEFAULT_DB_PATH): 
       files_json TEXT,
       status TEXT NOT NULL DEFAULT 'queued',
       report_json TEXT,
+      revision INTEGER NOT NULL DEFAULT 1,
+      review_feedback TEXT,
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
     );
@@ -137,6 +141,18 @@ export function openHubDb(dbPath = process.env.HUB_DB_PATH || DEFAULT_DB_PATH): 
     CREATE INDEX IF NOT EXISTS idx_questions_open
       ON questions (workspace, status, created_at);
   `);
+
+  // Non-destructive migration for existing hub.db files created before revision columns existed.
+  for (const sql of [
+    `ALTER TABLE tasks ADD COLUMN revision INTEGER NOT NULL DEFAULT 1`,
+    `ALTER TABLE tasks ADD COLUMN review_feedback TEXT`,
+  ]) {
+    try {
+      db.exec(sql);
+    } catch {
+      // Column already exists
+    }
+  }
 
   return db;
 }
@@ -352,9 +368,9 @@ export function createTask(
 
   db.query(
     `INSERT INTO tasks (
-       id, workspace, assignee, assigned_by, title, instructions, files_json, status, report_json, created_at, updated_at
+       id, workspace, assignee, assigned_by, title, instructions, files_json, status, report_json, revision, review_feedback, created_at, updated_at
      )
-     VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', NULL, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', NULL, 1, NULL, ?, ?)`,
   ).run(
     id,
     input.workspace,
@@ -377,9 +393,96 @@ export function createTask(
     files_json: filesJson,
     status: "queued",
     report_json: null,
+    revision: 1,
+    review_feedback: null,
     created_at: now,
     updated_at: now,
   };
+}
+
+/**
+ * Orchestrator requests changes on a completed/failed task, incrementing its
+ * revision and re-queuing it for the same executor (or a specified assignee).
+ */
+export function requestTaskChanges(
+  db: Database,
+  input: {
+    workspace: string;
+    taskId: string;
+    feedback: string;
+    files?: string[];
+    assignee?: string;
+  },
+): TaskRow | null {
+  const run = db.transaction((): TaskRow | null => {
+    const existing = db
+      .query<TaskRow, [string, string]>(
+        `SELECT * FROM tasks WHERE id = ? AND workspace = ?`,
+      )
+      .get(input.taskId, input.workspace);
+    if (!existing) return null;
+
+    const now = Date.now();
+    const nextRevision = (existing.revision ?? 1) + 1;
+    const nextAssignee = input.assignee?.trim() || existing.assignee;
+    const nextFilesJson =
+      input.files && input.files.length > 0 ? JSON.stringify(input.files) : existing.files_json;
+
+    db.query(
+      `UPDATE tasks
+       SET assignee = ?,
+           files_json = ?,
+           status = 'queued',
+           revision = ?,
+           review_feedback = ?,
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(nextAssignee, nextFilesJson, nextRevision, input.feedback, now, input.taskId);
+
+    return {
+      ...existing,
+      assignee: nextAssignee,
+      files_json: nextFilesJson,
+      status: "queued",
+      revision: nextRevision,
+      review_feedback: input.feedback,
+      updated_at: now,
+    };
+  });
+
+  return run.immediate();
+}
+
+export function approveTask(
+  db: Database,
+  input: {
+    workspace: string;
+    taskId: string;
+    notes?: string;
+  },
+): TaskRow | null {
+  const run = db.transaction((): TaskRow | null => {
+    const existing = db
+      .query<TaskRow, [string, string]>(
+        `SELECT * FROM tasks WHERE id = ? AND workspace = ?`,
+      )
+      .get(input.taskId, input.workspace);
+    if (!existing) return null;
+
+    const now = Date.now();
+    db.query(
+      `UPDATE tasks SET status = 'approved', review_feedback = ?, updated_at = ? WHERE id = ?`,
+    ).run(input.notes ?? null, now, input.taskId);
+
+    return {
+      ...existing,
+      status: "approved",
+      review_feedback: input.notes ?? null,
+      updated_at: now,
+    };
+  });
+
+  return run.immediate();
 }
 
 /**

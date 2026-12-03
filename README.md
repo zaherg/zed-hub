@@ -25,6 +25,7 @@ Coordinate multiple **official Zed Agent Panel & ACP threads**—for example **`
 - **Two expressive commands (`$orch` & `$exec`):** Each thread automatically uses whichever ACP client and model you selected in Zed’s UI—no model names to pass manually.
 - **Zero-timeout, zero-token waiting:** `hub await`, `hub await-reports`, and `hub await-answer` run as lightweight background shell commands (`--timeout 0` by default, ~0% CPU, zero wasted LLM turns) instead of hitting Zed’s 60-second MCP `tools/call` timeout.
 - **Bidirectional Q&A (`$exec` ⇄ `$orch`):** When an executor hits an ambiguity, it calls `ask_orchestrator` + `hub await-answer`. The orchestrator’s `hub await-reports` wakes up immediately with `status: "question"`, answers via `answer_question`, and resumes waiting—removing you as a manual middleman.
+- **Mandatory review & revision loop:** `$orch` inspects every executor’s diff/tests, sends specific fixes back via `request_changes` (re-queuing the task as revision N+1 and waking the same warm `$exec` thread immediately), and marks verified tasks `approved` via `approve_task` before merging and calling `finish_session`.
 - **Git worktree & MCP roots aware:** Resolves `git rev-parse --git-common-dir` + MCP `roots/list` + explicit `workspace` paths so your main checkout and Zed’s per-thread Git worktrees always share one coordination board.
 
 ---
@@ -117,7 +118,9 @@ Each thread calls `become_executor` and runs `hub await` (waits indefinitely wit
 2. `$orch` dispatches scoped tasks via `assign_task` and runs `hub await-reports` (blocks indefinitely with zero tokens until tasks finish **or an executor asks a question**).
 3. Both `$exec` threads wake up immediately, implement & commit on their own worktree branches (with Zed’s native diffs and permissions), and call `report_result`.
    - If an `$exec` thread encounters an ambiguity, it calls `ask_orchestrator` + `hub await-answer` instead of interrupting you. `$orch` wakes up automatically with `status: "question"`, answers via `answer_question`, and resumes `hub await-reports`.
-4. `$orch` wakes up with all reports, reviews diffs (`git diff main..wt-backend`), assigns follow-up fixes to warm executor threads if needed, merges, calls `finish_session` (which cleanly exits waiting `$exec` threads), and summarizes the result.
+4. `$orch` wakes up with all reports and **reviews the actual diffs & tests** (`git diff main..wt-backend`):
+   - If fixes are needed, `$orch` calls `request_changes({ taskId, feedback })` and runs `hub await-reports` again—the warm `$exec` thread immediately receives revision 2 with `reviewFeedback`, fixes every item, and re-reports.
+   - Once verified, `$orch` calls `approve_task({ taskId })`, merges, calls `finish_session` (which cleanly exits waiting `$exec` threads), and summarizes the result.
 
 ### Step 4 — Optional Live Terminal Dashboard
 Open Zed’s bottom terminal inside your repo and run:
@@ -136,6 +139,8 @@ Open Zed’s bottom terminal inside your repo and run:
 | `list_agents` | Both | Lists active threads, models, specialties, branches, and file locks |
 | `assign_task` | `$orch` | Queues a task for a specific executor name, specialty, or `"*"` and returns `awaitReportsCommand` |
 | `report_result` | `$exec` | Reports `completed` / `failed`, auto-attaches branch & commit, releases locks |
+| `request_changes` | `$orch` | Sends concrete review feedback back to the executor (`revision + 1`), immediately waking its `hub await` |
+| `approve_task` | `$orch` | Marks a reviewed task `approved` after verifying its diff and tests |
 | `ask_orchestrator` | `$exec` | Posts a question to `$orch` and returns `awaitAnswerCommand` |
 | `answer_question` | `$orch` | Answers an open question, immediately waking the waiting `$exec` thread |
 | `finish_session` | `$orch` | Marks the session done so awaiting `$exec` threads exit cleanly |

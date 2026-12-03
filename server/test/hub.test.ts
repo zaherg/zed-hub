@@ -452,4 +452,117 @@ describe("end-to-end MCP orchestrator + 2 parallel executors", () => {
       await Promise.all([orch.close(), exec.close()]);
     }
   });
+
+  test("review & revision loop: orch requests changes, warm exec receives revision 2 with feedback, fixes, and orch approves", async () => {
+    const repoDir = makeTempDir("hub-review-");
+    const dbPath = join(repoDir, "hub.db");
+    const cliPath = join(import.meta.dir, "..", "src", "cli.ts");
+
+    const orch = await connectClient("antigravity", repoDir, dbPath);
+    const exec = await connectClient("deepseek", repoDir, dbPath);
+
+    try {
+      const reg = parseToolJson(
+        await exec.callTool({
+          name: "become_executor",
+          arguments: { model: "deepseek-flash", specialty: "ui", workspace: repoDir },
+        }),
+      );
+      const t = parseToolJson(
+        await orch.callTool({
+          name: "assign_task",
+          arguments: {
+            assignee: reg.registered.name,
+            title: "Build Config tab",
+            instructions: "Add Config tab to main view",
+            workspace: repoDir,
+          },
+        }),
+      );
+
+      // Rev 1: Exec claims and submits initial work
+      const r1Claim = parseToolJson(
+        await exec.callTool({
+          name: "wait_for_task",
+          arguments: { name: reg.registered.name, timeoutSeconds: 5, workspace: repoDir },
+        }),
+      );
+      expect(r1Claim.task.revision).toBe(1);
+
+      await exec.callTool({
+        name: "report_result",
+        arguments: {
+          taskId: t.taskId,
+          name: reg.registered.name,
+          status: "completed",
+          summary: "Added Config tab",
+          workspace: repoDir,
+        },
+      });
+
+      // Exec immediately loops back to `hub await` waiting for review or next task
+      const execAwaitRev2 = Bun.spawn(
+        [process.execPath, "run", cliPath, "await", "--name", reg.registered.name, "--cwd", repoDir, "--db", dbPath],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+
+      // Orch reviews and requests changes!
+      const reqChanges = parseToolJson(
+        await orch.callTool({
+          name: "request_changes",
+          arguments: {
+            taskId: t.taskId,
+            feedback: "1) Add keyboard shortcut Cmd+3 for Config tab. 2) Fix empty-state padding.",
+            workspace: repoDir,
+          },
+        }),
+      );
+      expect(reqChanges.revision).toBe(2);
+      expect(reqChanges.awaitReportsCommand).toContain("await-reports");
+
+      // Orch waits for rev 2 report
+      const orchAwaitRev2 = Bun.spawn(
+        [process.execPath, "run", cliPath, "await-reports", "--tasks", t.taskId, "--cwd", repoDir, "--db", dbPath],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+
+      // Exec wakes up immediately with revision 2 and exact reviewFeedback
+      const rev2Assigned = JSON.parse(await new Response(execAwaitRev2.stdout).text());
+      expect(await execAwaitRev2.exited).toBe(0);
+      expect(rev2Assigned.status).toBe("assigned");
+      expect(rev2Assigned.task.id).toBe(t.taskId);
+      expect(rev2Assigned.task.revision).toBe(2);
+      expect(rev2Assigned.task.reviewFeedback).toContain("Cmd+3");
+
+      // Exec fixes both review items and submits rev 2
+      await exec.callTool({
+        name: "report_result",
+        arguments: {
+          taskId: t.taskId,
+          name: reg.registered.name,
+          status: "completed",
+          summary: "Added Cmd+3 shortcut and fixed empty-state padding",
+          workspace: repoDir,
+        },
+      });
+
+      // Orch wakes up with rev 2 completed report and approves
+      const rev2Report = JSON.parse(await new Response(orchAwaitRev2.stdout).text());
+      expect(await orchAwaitRev2.exited).toBe(0);
+      expect(rev2Report.status).toBe("done");
+      expect(rev2Report.reports[0].revision).toBe(2);
+      expect(rev2Report.reports[0].report.summary).toContain("Cmd+3");
+
+      const approved = parseToolJson(
+        await orch.callTool({
+          name: "approve_task",
+          arguments: { taskId: t.taskId, notes: "LGTM", workspace: repoDir },
+        }),
+      );
+      expect(approved.status).toBe("approved");
+      expect(approved.revision).toBe(2);
+    } finally {
+      await Promise.all([orch.close(), exec.close()]);
+    }
+  });
 });
