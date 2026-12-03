@@ -384,9 +384,9 @@ export function createHubMcpServer(opts: { cwd: string; dbPath?: string }) {
       instructions: z
         .string()
         .describe(
-          "Self-contained brief: 1-2 sentence goal/why (no chat history), concrete requirements and non-goals, and exact verification commands to run",
+          "Compact self-contained brief (no chat history): Goal (1-2 sentences), Files and symbols to edit/follow, bulleted Requirements and edge cases, Non-goals, and exact Verify commands",
         ),
-      files: z.array(z.string()).optional().describe("Optional list of target file paths"),
+      files: z.array(z.string()).optional().describe("Target file paths for this task (recommended so executors skip search turns)"),
       assignedBy: z.string().optional().describe("Optional orchestrator name"),
       workspace: z.string().optional().describe("Optional absolute path to the project/repo root"),
     },
