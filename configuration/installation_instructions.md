@@ -13,8 +13,8 @@ Hub coordinates multiple Zed Agent Panel threads (official `agy acp` threads, Ze
    ```bash
    ./server/dist/hub install-skills
    ```
-3. In Zed's Threads Sidebar:
-   - Start your executor thread(s) first and run `$exec` (use `$exec` instead of `/exec` in `antigravity-acp` and external ACP threads, since Zed reserves leading `/` for ACP-declared commands).
-   - Start your orchestrator thread and run `$orch <goal>`.
+3. In Zed's Threads Sidebar (either order works thanks to zero-timeout `hub await` / `hub await-reports`):
+   - Run `$exec` in executor thread(s) (use `$exec` instead of `/exec` in `antigravity-acp` and external ACP threads, since Zed reserves leading `/` for ACP-declared commands).
+   - Run `$orch <goal>` in your orchestrator thread.
 
 All settings below are optional; by default the extension launches the compiled `server/dist/hub` binary directly.

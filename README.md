@@ -82,9 +82,9 @@ After updating `settings.json`, **open a new ACP thread** (existing ACP sessions
 
 ## Which One to Run First?
 
-**Start your `$exec` thread(s) first, then `$orch`.**
-- Starting `$exec` first puts your executors online and visible to `$orch` via `list_agents()` (along with their models, specialties, and Git branches/worktrees).
-- Queue-first works too: if you run `$orch` first and assign tasks by specialty (e.g. `assignee: "ui"`) or `"*"`, any `$exec` thread started afterward claims matching queued tasks immediately.
+**Either order works**—both sides use zero-timeout, zero-token background waiters (`hub await` and `hub await-reports`):
+- **Start `$orch` first (queue-first):** Let `$orch` take as long as it needs to plan, queue tasks (by specialty like `"ui"` / `"tests"` or `"*"`), and wait quietly on `hub await-reports`. Whenever you open `$exec` thread(s) afterward, they immediately claim matching queued tasks.
+- **Start `$exec` first (roster-first):** Your `$exec` threads register their models, specialties, and worktree branches right away and sleep quietly on `hub await` (~0% CPU, zero tokens) while `$orch` plans, so `$orch` can see the exact live roster via `list_agents()` from step 1.
 
 > **Why `$exec` / `$orch` instead of `/exec` / `/orch`?**
 > Zed intercepts messages starting with `/` in external ACP threads (for example `antigravity-acp` only accepts `/plan`, `/logout`, `/usage`). Using `$exec` and `$orch` bypasses Zed’s leading-`/` filter and triggers the `hub` skills and MCP tools cleanly in every ACP provider. *(In Zed’s built-in Agent Panel, `/exec` and `/orch` also work.)*
@@ -93,7 +93,7 @@ After updating `settings.json`, **open a new ACP thread** (existing ACP sessions
 
 ## Example Walkthrough (3 Threads in Zed)
 
-### Step 1 — Open Executor Threads First *(Zed Threads Sidebar)*
+### Step 1 — Open Executor Threads *(Zed Threads Sidebar — before or after `$orch`)*
 - **Thread 1:** Pick **`antigravity-acp` → Gemini 4 Hydrogen** (open in a **Zed Git Worktree**, e.g. `wt-backend`) and send:
   ```text
   $exec
