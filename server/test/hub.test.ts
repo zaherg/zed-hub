@@ -732,4 +732,112 @@ describe("end-to-end MCP orchestrator + 2 parallel executors", () => {
       await Promise.all([orch.close(), execA.close(), execB.close()]);
     }
   });
+
+  test("PID liveness: live busy executor keeps locks past 10m; dead executor wakes await-reports as stalled; dead orch wakes await-answer", async () => {
+    const repoDir = makeTempDir("hub-liveness-");
+    const dbPath = join(repoDir, "hub.db");
+    const cliPath = join(import.meta.dir, "..", "src", "cli.ts");
+
+    const orch = await connectClient("antigravity", repoDir, dbPath);
+    const exec1 = await connectClient("deepseek", repoDir, dbPath);
+    const exec2 = await connectClient("hydrogen", repoDir, dbPath);
+
+    try {
+      await orch.callTool({ name: "become_orchestrator", arguments: { workspace: repoDir } });
+      const reg1 = parseToolJson(
+        await exec1.callTool({
+          name: "become_executor",
+          arguments: { model: "deepseek-flash", workspace: repoDir },
+        }),
+      );
+      const reg2 = parseToolJson(
+        await exec2.callTool({
+          name: "become_executor",
+          arguments: { model: "gemini-4-hydrogen", workspace: repoDir },
+        }),
+      );
+      const name1 = reg1.registered.name as string;
+      const name2 = reg2.registered.name as string;
+
+      // 1. Live executor claims task & file lock; age last_seen by 20 minutes to simulate a long build
+      const t = parseToolJson(
+        await orch.callTool({
+          name: "assign_task",
+          arguments: { assignee: name1, title: "Long build", instructions: "Compile project", workspace: repoDir },
+        }),
+      );
+      await exec1.callTool({
+        name: "wait_for_task",
+        arguments: { name: name1, timeoutSeconds: 5, workspace: repoDir },
+      });
+      await exec1.callTool({
+        name: "claim_files",
+        arguments: { name: name1, files: ["src/core.ts"], workspace: repoDir },
+      });
+
+      const rawDb = openHubDb(dbPath);
+      const twentyMinAgo = Date.now() - 20 * 60 * 1000;
+      rawDb.query(`UPDATE agents SET last_seen = ? WHERE name = ?`).run(twentyMinAgo, name1);
+      rawDb.query(`UPDATE file_locks SET locked_at = ? WHERE owner = ?`).run(twentyMinAgo, name1);
+      rawDb.close();
+
+      // Live PID must protect exec1's lock even when last_seen and locked_at are 20 minutes old!
+      const conflict = await exec2.callTool({
+        name: "claim_files",
+        arguments: { name: name2, files: ["src/core.ts"], workspace: repoDir },
+      });
+      expect(conflict.isError).toBe(true);
+
+      // Live PID must NOT falsely trigger "stalled" on await-reports
+      const stillPending = parseToolJson(
+        await orch.callTool({
+          name: "wait_for_reports",
+          arguments: { taskIds: [t.taskId], timeoutSeconds: 1, workspace: repoDir },
+        }),
+      );
+      expect(stillPending.status).toBe("pending");
+
+      // 2. Now kill/close exec1 while orch waits on `hub await-reports` -> must wake immediately as "stalled"
+      const awaitRep = Bun.spawn(
+        [process.execPath, "run", cliPath, "await-reports", "--tasks", t.taskId, "--cwd", repoDir, "--db", dbPath],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      await Bun.sleep(100);
+      await exec1.close();
+
+      const stalledOut = JSON.parse(await new Response(awaitRep.stdout).text());
+      expect(await awaitRep.exited).toBe(0);
+      expect(stalledOut.status).toBe("stalled");
+      expect(stalledOut.stalledTasks[0].taskId).toBe(t.taskId);
+
+      // Now that exec1's process is dead, exec2 can immediately reap and acquire src/core.ts
+      const acquired = parseToolJson(
+        await exec2.callTool({
+          name: "claim_files",
+          arguments: { name: name2, files: ["src/core.ts"], workspace: repoDir },
+        }),
+      );
+      expect(acquired.acquired).toEqual(["src/core.ts"]);
+
+      // 3. Exec2 asks a question, waits on `hub await-answer`, then orch closes -> must wake as "orchestrator_offline"
+      const asked = parseToolJson(
+        await exec2.callTool({
+          name: "ask_orchestrator",
+          arguments: { name: name2, taskId: t.taskId, question: "Still there?", workspace: repoDir },
+        }),
+      );
+      const awaitAns = Bun.spawn(
+        [process.execPath, "run", cliPath, "await-answer", "--question", asked.questionId, "--cwd", repoDir, "--db", dbPath],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      await Bun.sleep(100);
+      await orch.close();
+
+      const offlineOut = JSON.parse(await new Response(awaitAns.stdout).text());
+      expect(await awaitAns.exited).toBe(0);
+      expect(offlineOut.status).toBe("orchestrator_offline");
+    } finally {
+      await Promise.allSettled([orch.close(), exec1.close(), exec2.close()]);
+    }
+  });
 });

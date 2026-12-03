@@ -15,7 +15,7 @@ Follow this exact protocol:
 3. Plan the work and split independent subtasks with clear file boundaries so executors do not collide.
 4. Dispatch tasks with `assign_task`, targeting an executor name, a specialty tag such as `"ui"`, or `"*"`.
 5. Run the `awaitReportsCommand` returned by `assign_task` in your terminal tool to wait with zero polling turns. Pass comma-separated IDs to `--tasks` to wait on multiple tasks, or add `--any` to wake on the first completion. Fall back to MCP `wait_for_reports` only if terminal commands are unavailable.
-6. If `hub await-reports` or `wait_for_reports` returns `status: "question"`, read `openQuestions`, answer each with `answer_question`, and immediately resume `hub await-reports`. Escalate to the user only when you genuinely need user input.
+6. Handle `hub await-reports` events immediately. If it returns `status: "question"`, answer each item in `openQuestions` with `answer_question` and resume waiting. If it returns `status: "stalled"`, call `requeue_task` for each stalled task and resume waiting. Escalate to the user only when you genuinely need user input.
 7. When executors report back, review their actual diff, modified files, and test output against requirements before merging:
    - If anything is wrong, incomplete, untested, or off-spec, call `request_changes({ taskId, feedback })` with concrete fixes and immediately run the returned `awaitReportsCommand`. Repeat until the submission passes review.
    - If an executor crashes or stalls mid-task, call `requeue_task({ taskId })` to release its locks and reassign the work.

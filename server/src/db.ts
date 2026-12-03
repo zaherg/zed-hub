@@ -17,6 +17,7 @@ export interface AgentRow {
   branch: string | null;
   worktree_path: string | null;
   status: AgentStatus;
+  pid: number | null;
   last_seen: number;
 }
 
@@ -73,8 +74,28 @@ export const DEFAULT_DB_PATH = join(homedir(), ".local", "share", "hub", "hub.db
 export const DEFAULT_AGENT_STALE_MS = 10 * 60 * 1000;
 export const DEFAULT_LOCK_TTL_MS = 15 * 60 * 1000;
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 const dbPathByHandle = new WeakMap<Database, string>();
+
+export function isPidAlive(pid: number | null | undefined): boolean {
+  if (!pid || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: unknown) {
+    return (err as { code?: string })?.code === "EPERM";
+  }
+}
+
+export function isAgentAlive(
+  agent: Pick<AgentRow, "pid" | "last_seen">,
+  now = Date.now(),
+  staleAfterMs = DEFAULT_AGENT_STALE_MS,
+): boolean {
+  if (agent.pid === 0) return false;
+  if (typeof agent.pid === "number" && agent.pid > 0) return isPidAlive(agent.pid);
+  return agent.last_seen >= now - staleAfterMs;
+}
 
 export function getNotifyPath(dbPath: string): string {
   return `${dbPath}.notify`;
@@ -139,6 +160,7 @@ export function openHubDb(dbPath = process.env.HUB_DB_PATH || DEFAULT_DB_PATH): 
       branch TEXT,
       worktree_path TEXT,
       status TEXT NOT NULL DEFAULT 'idle',
+      pid INTEGER,
       last_seen INTEGER NOT NULL,
       PRIMARY KEY (workspace, name)
     );
@@ -204,6 +226,7 @@ export function openHubDb(dbPath = process.env.HUB_DB_PATH || DEFAULT_DB_PATH): 
     `ALTER TABLE tasks ADD COLUMN session_id TEXT`,
     `ALTER TABLE sessions ADD COLUMN session_id TEXT NOT NULL DEFAULT ''`,
     `ALTER TABLE questions ADD COLUMN session_id TEXT`,
+    `ALTER TABLE agents ADD COLUMN pid INTEGER`,
   ]) {
     try {
       db.exec(sql);
@@ -427,16 +450,20 @@ export function listOpenQuestions(
 
 export function upsertAgent(
   db: Database,
-  agent: Omit<AgentRow, "last_seen" | "status"> & { status?: AgentStatus },
+  agent: Omit<AgentRow, "last_seen" | "status" | "pid"> & {
+    status?: AgentStatus;
+    pid?: number | null;
+  },
 ): AgentRow {
   const run = db.transaction((): AgentRow => {
     const now = Date.now();
     const status = agent.status ?? "idle";
+    const pid = agent.pid ?? null;
     db.query(
       `INSERT INTO agents (
-         workspace, name, role, provider, model, specialty, branch, worktree_path, status, last_seen
+         workspace, name, role, provider, model, specialty, branch, worktree_path, status, pid, last_seen
        )
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(workspace, name) DO UPDATE SET
          role = excluded.role,
          provider = excluded.provider,
@@ -445,6 +472,7 @@ export function upsertAgent(
          branch = excluded.branch,
          worktree_path = excluded.worktree_path,
          status = excluded.status,
+         pid = excluded.pid,
          last_seen = excluded.last_seen`,
     ).run(
       agent.workspace,
@@ -456,11 +484,39 @@ export function upsertAgent(
       agent.branch,
       agent.worktree_path,
       status,
+      pid,
       now,
     );
-    return { ...agent, status, last_seen: now };
+    return { ...agent, status, pid, last_seen: now };
   });
   return run.immediate();
+}
+
+export function markAgentOffline(
+  db: Database,
+  workspace: string,
+  name: string,
+  pid: number,
+): boolean {
+  const run = db.transaction(() => {
+    const res = db
+      .query(`UPDATE agents SET pid = 0, status = 'idle' WHERE workspace = ? AND name = ? AND pid = ?`)
+      .run(workspace, name, pid);
+    return res.changes > 0;
+  });
+  const changed = run.immediate();
+  if (changed) notifyHubChange(db);
+  return changed;
+}
+
+export function getAgent(db: Database, workspace: string, name: string): AgentRow | null {
+  return (
+    db
+      .query<AgentRow, [string, string]>(
+        `SELECT * FROM agents WHERE workspace = ? AND name = ?`,
+      )
+      .get(workspace, name) ?? null
+  );
 }
 
 export function touchAgent(db: Database, workspace: string, name: string): void {
@@ -490,8 +546,8 @@ export function listAgents(
         .query<AgentRow, []>(`SELECT * FROM agents ORDER BY workspace ASC, role DESC, name ASC`)
         .all();
 
-  const cutoff = Date.now() - staleAfterMs;
-  const annotated = rows.map((r) => ({ ...r, stale: r.last_seen < cutoff }));
+  const now = Date.now();
+  const annotated = rows.map((r) => ({ ...r, stale: !isAgentAlive(r, now, staleAfterMs) }));
   return includeStale ? annotated : annotated.filter((r) => !r.stale);
 }
 
@@ -891,25 +947,28 @@ export function claimFiles(
 
   const run = db.transaction(() => {
     const now = Date.now();
-    // Reap expired locks or locks owned by stale/crashed agents before checking conflicts.
-    db.query(
-      `DELETE FROM file_locks
-       WHERE workspace = ?
-         AND (
-           locked_at < ?
-           OR owner IN (SELECT name FROM agents WHERE workspace = ? AND last_seen < ?)
-         )`,
-    ).run(workspace, now - lockTtlMs, workspace, now - agentStaleMs);
-
     const uniqueFiles = [...new Set(files)];
     const conflicts: Array<{ file: string; owner: string }> = [];
+
     for (const file of uniqueFiles) {
       const row = db
         .query<FileLockRow, [string, string]>(
           `SELECT * FROM file_locks WHERE workspace = ? AND file_path = ?`,
         )
         .get(workspace, file);
-      if (row && row.owner !== owner) {
+      if (!row || row.owner === owner) continue;
+
+      const ownerAgent = getAgent(db, workspace, row.owner);
+      const ownerDead = ownerAgent
+        ? !isAgentAlive(ownerAgent, now, agentStaleMs)
+        : row.locked_at < now - lockTtlMs;
+
+      if (ownerDead) {
+        db.query(`DELETE FROM file_locks WHERE workspace = ? AND file_path = ?`).run(
+          workspace,
+          file,
+        );
+      } else {
         conflicts.push({ file, owner: row.owner });
       }
     }
@@ -921,7 +980,7 @@ export function claimFiles(
       db.query(
         `INSERT INTO file_locks (workspace, file_path, owner, locked_at)
          VALUES (?, ?, ?, ?)
-         ON CONFLICT(workspace, file_path) DO UPDATE SET locked_at = excluded.locked_at`,
+         ON CONFLICT(workspace, file_path) DO UPDATE SET owner = excluded.owner, locked_at = excluded.locked_at`,
       ).run(workspace, file, owner, now);
     }
     return { acquired: uniqueFiles, conflicts: [] };

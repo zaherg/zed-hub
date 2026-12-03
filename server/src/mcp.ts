@@ -13,6 +13,7 @@ import {
   getSessionStatus,
   listAgents,
   listFileLocks,
+  markAgentOffline,
   openHubDb,
   releaseFiles,
   reportTask,
@@ -84,7 +85,21 @@ export function createHubMcpServer(opts: { cwd: string; dbPath?: string }) {
   let sessionDir: string | null = null;
   let sessionSpecialty: string | null = null;
   let sessionAgentName: string | null = null;
+  let sessionWorkspaceKey: string | null = null;
   let activeSessionId: string | null = null;
+  let cleanedUp = false;
+
+  const markOffline = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    if (sessionWorkspaceKey && sessionAgentName) {
+      try {
+        markAgentOffline(db, sessionWorkspaceKey, sessionAgentName, process.pid);
+      } catch {
+        // Ignore DB close races during shutdown
+      }
+    }
+  };
 
   const resolveProjectDir = async (explicitWorkspace?: string): Promise<string> => {
     if (explicitWorkspace !== undefined) {
@@ -221,6 +236,7 @@ export function createHubMcpServer(opts: { cwd: string; dbPath?: string }) {
       const provider = getProviderName();
       const agentName = name?.trim() || buildAutoName(git, "orchestrator", model);
       sessionAgentName = agentName;
+      sessionWorkspaceKey = git.workspaceKey;
 
       const sess = startSession(db, git.workspaceKey);
       activeSessionId = sess.session_id;
@@ -235,6 +251,7 @@ export function createHubMcpServer(opts: { cwd: string; dbPath?: string }) {
         branch: git.branch,
         worktree_path: git.worktreePath,
         status: "busy",
+        pid: process.pid,
       });
 
       const online = listAgents(db, git.workspaceKey);
@@ -272,6 +289,7 @@ export function createHubMcpServer(opts: { cwd: string; dbPath?: string }) {
       const provider = getProviderName();
       const agentName = name?.trim() || buildAutoName(git, "executor", model, specialty);
       sessionAgentName = agentName;
+      sessionWorkspaceKey = git.workspaceKey;
       sessionSpecialty = specialty?.trim() || null;
 
       const sess = getSessionStatus(db, git.workspaceKey);
@@ -287,6 +305,7 @@ export function createHubMcpServer(opts: { cwd: string; dbPath?: string }) {
         branch: git.branch,
         worktree_path: git.worktreePath,
         status: "idle",
+        pid: process.pid,
       });
 
       const worktreeWarning =
@@ -699,11 +718,29 @@ export function createHubMcpServer(opts: { cwd: string; dbPath?: string }) {
     }),
   );
 
-  return { server, db };
+  return { server, db, markOffline };
 }
 
 export async function runMcpStdioServer(opts: { cwd: string; dbPath?: string }) {
-  const { server } = createHubMcpServer(opts);
+  const { server, db, markOffline } = createHubMcpServer(opts);
   const transport = new StdioServerTransport();
+  const cleanup = () => {
+    markOffline();
+    try {
+      db.close();
+    } catch {
+      // Already closed
+    }
+  };
+  transport.onclose = cleanup;
+  process.stdin.once("end", cleanup);
+  process.once("SIGTERM", () => {
+    cleanup();
+    process.exit(0);
+  });
+  process.once("SIGINT", () => {
+    cleanup();
+    process.exit(0);
+  });
   await server.connect(transport);
 }

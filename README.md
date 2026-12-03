@@ -139,7 +139,7 @@ hub install-skills [--workspace <dir>] [--out <dir>]
 
 - **Tools do not appear in an external ACP thread.** Confirm `"hub"` is declared directly under `"context_servers"` in `~/.config/zed/settings.json` with `"enabled": true`, then open a new ACP thread.
 - **Executor does not pick up a queued task.** Run `./server/dist/hub status --all` to check that both threads resolved to the same workspace path. After rebuilding `server/dist/hub`, restart `hub` in **Settings** > **AI** > **MCP Servers**.
-- **An executor crashed mid-task.** Call `requeue_task` from `$orch` to free its locks and return the task to the queue, or run `./server/dist/hub reset` to clear workspace state.
+- **An executor crashed mid-task.** `hub await-reports` checks the executor's `hub mcp` process PID and wakes `$orch` with `status: "stalled"` when the process dies. Call `requeue_task` from `$orch` to free its locks and reassign the work, or run `./server/dist/hub reset` to clear workspace state.
 
 ## Development
 

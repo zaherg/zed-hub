@@ -3,10 +3,13 @@ import { watch, type FSWatcher } from "node:fs";
 import {
   claimNextTask,
   ensureNotifyFile,
+  getAgent,
   getDbPath,
   getQuestionById,
   getSessionStatus,
   getTasksByIds,
+  isAgentAlive,
+  listAgents,
   listOpenQuestions,
   touchAgent,
   type QuestionRow,
@@ -256,6 +259,32 @@ export async function awaitReports(
         };
       }
 
+      const now = Date.now();
+      const stalledTasks = rows
+        .filter((r) => r.status === "in_progress")
+        .flatMap((r) => {
+          const agent = getAgent(db, opts.workspace, r.assignee);
+          if (!agent || isAgentAlive(agent, now)) return [];
+          return [
+            {
+              taskId: r.id,
+              assignee: r.assignee,
+              title: r.title,
+              reason: "Executor process is no longer running",
+            },
+          ];
+        });
+
+      if (stalledTasks.length > 0) {
+        return {
+          status: "stalled" as const,
+          stalledTasks,
+          reports: rows.map(formatTaskReport),
+          nextAction:
+            "Call `requeue_task` for each stalled task to release its locks and reassign it.",
+        };
+      }
+
       const remaining = deadline === Infinity ? fallbackPollMs : deadline - Date.now();
       if (remaining <= 0) break;
       await wake.wait(Math.min(fallbackPollMs, remaining), opts.signal);
@@ -313,6 +342,16 @@ export async function awaitAnswer(
           status: "session_done" as const,
           sessionId: sess?.session_id ?? null,
           summary: sess?.summary ?? null,
+        };
+      }
+
+      const allAgents = listAgents(db, opts.workspace, undefined, true);
+      const orchestrators = allAgents.filter((a) => a.role === "orchestrator");
+      if (orchestrators.length > 0 && orchestrators.every((a) => a.stale)) {
+        return {
+          status: "orchestrator_offline" as const,
+          questionId: q.id,
+          message: "Orchestrator process disconnected before answering.",
         };
       }
 
