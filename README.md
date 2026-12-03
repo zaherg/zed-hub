@@ -70,7 +70,7 @@ If you also want `/orch` and `/exec` slash commands in Zed's built-in agent, ope
 
 ## Run a session
 
-Either start order works because both roles wait with zero-timeout CLI commands that poll SQLite every 400 milliseconds.
+Either start order works because both roles wait with zero-timeout CLI commands that wake on `fs.watch` file events (with a 2 second fallback timer).
 
 - Start `$exec` first if you want `$orch` to see every executor's name, specialty, and Git branch right away.
 - Start `$orch` first if you want `$orch` to plan and queue tasks by specialty or `"*"` before opening executor threads.

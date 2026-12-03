@@ -217,7 +217,7 @@ async function main() {
       }
       const ac = createAbortOnSignal();
       const db = openHubDb(dbPath);
-      const git = getGitContext(cwd);
+      const git = getGitContext(cwd, false);
       try {
         const result = await awaitTask(db, {
           workspace: git.workspaceKey,
@@ -225,7 +225,6 @@ async function main() {
           specialty: flags.values.get("--specialty"),
           sessionId: flags.values.get("--session"),
           timeoutMs: parseTimeoutMs(flags.values.get("--timeout")),
-          pollMs: 400,
           signal: ac.signal,
         });
         if (ac.signal.aborted) process.exit(130);
@@ -250,14 +249,13 @@ async function main() {
         .filter(Boolean);
       const ac = createAbortOnSignal();
       const db = openHubDb(dbPath);
-      const git = getGitContext(cwd);
+      const git = getGitContext(cwd, false);
       try {
         const result = await awaitReports(db, {
           workspace: git.workspaceKey,
           taskIds,
           anyMode: flags.booleans.has("--any"),
           timeoutMs: parseTimeoutMs(flags.values.get("--timeout")),
-          pollMs: 400,
           signal: ac.signal,
         });
         if (ac.signal.aborted) process.exit(130);
@@ -282,14 +280,13 @@ async function main() {
       }
       const ac = createAbortOnSignal();
       const db = openHubDb(dbPath);
-      const git = getGitContext(cwd);
+      const git = getGitContext(cwd, false);
       try {
         const result = await awaitAnswer(db, {
           workspace: git.workspaceKey,
           questionId,
           sessionId: flags.values.get("--session"),
           timeoutMs: parseTimeoutMs(flags.values.get("--timeout")),
-          pollMs: 400,
           signal: ac.signal,
         });
         if (ac.signal.aborted) process.exit(130);
@@ -328,7 +325,7 @@ async function main() {
 
     case "reset": {
       const db = openHubDb(dbPath);
-      const git = getGitContext(cwd);
+      const git = getGitContext(cwd, false);
       resetWorkspace(db, all ? undefined : git.workspaceKey);
       db.close();
       console.log(all ? "Cleared all hub workspaces." : `Cleared hub state for ${git.repoName}.`);

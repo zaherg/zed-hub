@@ -1,5 +1,5 @@
-import { existsSync, realpathSync, statSync } from "node:fs";
-import { basename, dirname, resolve } from "node:path";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 
 export interface GitContext {
   workspaceKey: string;
@@ -9,6 +9,16 @@ export interface GitContext {
   isWorktree: boolean;
   headCommit: string | null;
 }
+
+interface StaticRepoInfo {
+  workspaceKey: string;
+  repoName: string;
+  worktreePath: string;
+  isWorktree: boolean;
+  gitDir: string | null;
+}
+
+const repoCache = new Map<string, StaticRepoInfo>();
 
 export function assertExistingDirectory(inputPath: string): string {
   const trimmed = inputPath.trim();
@@ -43,65 +53,124 @@ function runGit(cwd: string, args: string[]): string | null {
   return out.length > 0 ? out : null;
 }
 
-export function resolveWorkspaceKey(cwd: string): string {
-  const abs = canonicalPath(cwd);
-  const commonDir = runGit(abs, ["rev-parse", "--git-common-dir"]);
-  if (commonDir) {
-    return canonicalPath(resolve(abs, commonDir));
+function findDotGit(startDir: string): { topLevel: string; dotGitPath: string } | null {
+  let cur = startDir;
+  while (true) {
+    const candidate = join(cur, ".git");
+    if (existsSync(candidate)) {
+      return { topLevel: cur, dotGitPath: candidate };
+    }
+    const parent = dirname(cur);
+    if (parent === cur) return null;
+    cur = parent;
   }
-  return abs;
 }
 
-export function getGitContext(cwd: string): GitContext {
-  const absCwd = canonicalPath(cwd);
-  const repoPaths = runGit(absCwd, [
-    "rev-parse",
-    "--git-common-dir",
-    "--git-dir",
-    "--show-toplevel",
-  ]);
+function resolveStaticRepo(absCwd: string): StaticRepoInfo {
+  const cached = repoCache.get(absCwd);
+  if (cached) return cached;
 
-  let commonDirRaw: string | null = null;
-  let gitDirRaw: string | null = null;
-  let topLevel = absCwd;
+  const found = findDotGit(absCwd);
+  let info: StaticRepoInfo;
 
-  if (repoPaths) {
-    const lines = repoPaths.split("\n");
-    commonDirRaw = lines[0]?.trim() || null;
-    gitDirRaw = lines[1]?.trim() || null;
-    if (lines[2]?.trim()) {
-      topLevel = canonicalPath(lines[2].trim());
-    }
-  }
-
-  let branch: string | null = null;
-  let headCommit: string | null = null;
-  if (commonDirRaw) {
-    const headInfo = runGit(absCwd, ["rev-parse", "--abbrev-ref", "HEAD", "--short", "HEAD"]);
-    if (headInfo) {
-      const lines = headInfo.split("\n");
-      branch = lines[0]?.trim() || null;
-      headCommit = lines[1]?.trim() || null;
+  if (!found) {
+    info = {
+      workspaceKey: absCwd,
+      repoName: basename(absCwd),
+      worktreePath: absCwd,
+      isWorktree: false,
+      gitDir: null,
+    };
+  } else {
+    const st = statSync(found.dotGitPath);
+    if (st.isDirectory()) {
+      const gitDir = canonicalPath(found.dotGitPath);
+      info = {
+        workspaceKey: gitDir,
+        repoName: basename(found.topLevel),
+        worktreePath: found.topLevel,
+        isWorktree: false,
+        gitDir,
+      };
     } else {
-      branch = runGit(absCwd, ["symbolic-ref", "--short", "HEAD"]);
+      // Worktree or submodule: `.git` is a file containing `gitdir: <path>`.
+      const raw = readFileSync(found.dotGitPath, "utf8");
+      const match = raw.match(/^gitdir:\s*(.+)$/m);
+      if (match) {
+        const gitDir = canonicalPath(resolve(found.topLevel, match[1].trim()));
+        const commonFile = join(gitDir, "commondir");
+        const workspaceKey = existsSync(commonFile)
+          ? canonicalPath(resolve(gitDir, readFileSync(commonFile, "utf8").trim()))
+          : gitDir;
+        const repoName =
+          basename(workspaceKey) === ".git"
+            ? basename(dirname(workspaceKey))
+            : basename(found.topLevel);
+        info = {
+          workspaceKey,
+          repoName,
+          worktreePath: found.topLevel,
+          isWorktree: gitDir !== workspaceKey,
+          gitDir,
+        };
+      } else {
+        const commonDir = runGit(absCwd, ["rev-parse", "--git-common-dir"]);
+        const workspaceKey = commonDir ? canonicalPath(resolve(absCwd, commonDir)) : absCwd;
+        info = {
+          workspaceKey,
+          repoName: basename(found.topLevel),
+          worktreePath: found.topLevel,
+          isWorktree: false,
+          gitDir: workspaceKey,
+        };
+      }
     }
   }
 
-  const workspaceKey = commonDirRaw ? canonicalPath(resolve(absCwd, commonDirRaw)) : absCwd;
-  const gitDir = gitDirRaw ? canonicalPath(resolve(absCwd, gitDirRaw)) : null;
-  const isWorktree = Boolean(gitDir && commonDirRaw && gitDir !== workspaceKey);
+  repoCache.set(absCwd, info);
+  return info;
+}
 
-  const repoName =
-    basename(workspaceKey) === ".git"
-      ? basename(dirname(workspaceKey))
-      : basename(topLevel);
+function readHeadFast(info: StaticRepoInfo): { branch: string | null; headCommit: string | null } {
+  if (!info.gitDir) return { branch: null, headCommit: null };
+  const headPath = join(info.gitDir, "HEAD");
+  if (!existsSync(headPath)) return { branch: null, headCommit: null };
+
+  const headRaw = readFileSync(headPath, "utf8").trim();
+  if (headRaw.startsWith("ref:")) {
+    const ref = headRaw.slice(4).trim();
+    const branch = ref.startsWith("refs/heads/") ? ref.slice("refs/heads/".length) : ref;
+    const looseRef = join(info.workspaceKey, ref);
+    if (existsSync(looseRef)) {
+      const sha = readFileSync(looseRef, "utf8").trim();
+      return { branch, headCommit: sha ? sha.slice(0, 7) : null };
+    }
+    // Fallback for packed-refs or unborn branch.
+    const headCommit = runGit(info.worktreePath, ["rev-parse", "--short", "HEAD"]);
+    return { branch, headCommit };
+  }
+
+  // Detached HEAD contains the commit SHA directly.
+  return { branch: "HEAD", headCommit: headRaw ? headRaw.slice(0, 7) : null };
+}
+
+export function resolveWorkspaceKey(cwd: string): string {
+  return resolveStaticRepo(canonicalPath(cwd)).workspaceKey;
+}
+
+export function getGitContext(cwd: string, includeHead = true): GitContext {
+  const absCwd = canonicalPath(cwd);
+  const info = resolveStaticRepo(absCwd);
+  const { branch, headCommit } = includeHead
+    ? readHeadFast(info)
+    : { branch: null, headCommit: null };
 
   return {
-    workspaceKey,
-    repoName,
+    workspaceKey: info.workspaceKey,
+    repoName: info.repoName,
     branch,
-    worktreePath: topLevel,
-    isWorktree,
+    worktreePath: info.worktreePath,
+    isWorktree: info.isWorktree,
     headCommit,
   };
 }

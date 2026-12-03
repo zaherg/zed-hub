@@ -5,4 +5,5 @@
 *.db
 *.db-wal
 *.db-shm
+*.notify
 .DS_Store

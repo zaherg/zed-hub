@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { mkdirSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -73,14 +73,56 @@ export const DEFAULT_DB_PATH = join(homedir(), ".local", "share", "hub", "hub.db
 export const DEFAULT_AGENT_STALE_MS = 10 * 60 * 1000;
 export const DEFAULT_LOCK_TTL_MS = 15 * 60 * 1000;
 
+const SCHEMA_VERSION = 2;
+const dbPathByHandle = new WeakMap<Database, string>();
+
+export function getNotifyPath(dbPath: string): string {
+  return `${dbPath}.notify`;
+}
+
+export function getDbPath(db: Database): string | undefined {
+  return dbPathByHandle.get(db);
+}
+
+/** Wakes any process watching this hub DB via fs.watch in <1ms without a daemon. */
+export function notifyHubChange(db: Database): void {
+  const dbPath = dbPathByHandle.get(db);
+  if (!dbPath || dbPath === ":memory:") return;
+  try {
+    writeFileSync(getNotifyPath(dbPath), "");
+  } catch {
+    // Non-fatal: waiters still have a fallback poll timer.
+  }
+}
+
+export function ensureNotifyFile(dbPath: string): string | null {
+  if (dbPath === ":memory:") return null;
+  const p = getNotifyPath(dbPath);
+  if (!existsSync(p)) {
+    try {
+      closeSync(openSync(p, "a"));
+    } catch {
+      return null;
+    }
+  }
+  return p;
+}
+
 export function openHubDb(dbPath = process.env.HUB_DB_PATH || DEFAULT_DB_PATH): Database {
   if (dbPath !== ":memory:") {
     mkdirSync(dirname(dbPath), { recursive: true });
   }
   const db = new Database(dbPath, { create: true });
+  dbPathByHandle.set(db, dbPath);
 
-  // Set busy_timeout before any locking PRAGMA or DDL.
-  db.exec(`PRAGMA busy_timeout = 5000;`);
+  // Set busy_timeout and NORMAL sync (safe in WAL mode, avoids per-write fsync stall).
+  db.exec(`PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL;`);
+
+  const versionRow = db.query<{ user_version: number }, []>(`PRAGMA user_version;`).get();
+  if (versionRow?.user_version === SCHEMA_VERSION) {
+    return db;
+  }
+
   const modeRow = db.query<{ journal_mode: string }, []>(`PRAGMA journal_mode;`).get();
   if (modeRow?.journal_mode?.toLowerCase() !== "wal") {
     db.exec(`PRAGMA journal_mode = WAL;`);
@@ -170,6 +212,8 @@ export function openHubDb(dbPath = process.env.HUB_DB_PATH || DEFAULT_DB_PATH): 
     }
   }
 
+  db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
+  ensureNotifyFile(dbPath);
   return db;
 }
 
@@ -222,7 +266,9 @@ export function finishSession(
     ).run(now, workspace);
     return { workspace, session_id: sessionId, status: "done", summary: summary ?? null, updated_at: now };
   });
-  return run.immediate();
+  const row = run.immediate();
+  notifyHubChange(db);
+  return row;
 }
 
 export function getSessionStatus(db: Database, workspace: string): SessionRow | null {
@@ -293,7 +339,9 @@ export function createQuestion(
       answered_at: null,
     };
   });
-  return run.immediate();
+  const row = run.immediate();
+  notifyHubChange(db);
+  return row;
 }
 
 export function answerQuestion(
@@ -326,7 +374,9 @@ export function answerQuestion(
       answered_at: now,
     };
   });
-  return run.immediate();
+  const row = run.immediate();
+  if (row) notifyHubChange(db);
+  return row;
 }
 
 export function getQuestionById(
@@ -498,7 +548,9 @@ export function createTask(
       updated_at: now,
     };
   });
-  return run.immediate();
+  const row = run.immediate();
+  notifyHubChange(db);
+  return row;
 }
 
 export function requestTaskChanges(
@@ -560,7 +612,9 @@ export function requestTaskChanges(
     };
   });
 
-  return run.immediate();
+  const res = run.immediate();
+  if (res.ok) notifyHubChange(db);
+  return res;
 }
 
 export function approveTask(
@@ -603,7 +657,9 @@ export function approveTask(
     };
   });
 
-  return run.immediate();
+  const res = run.immediate();
+  if (res.ok) notifyHubChange(db);
+  return res;
 }
 
 export function requeueTask(
@@ -665,7 +721,9 @@ export function requeueTask(
     };
   });
 
-  return run.immediate();
+  const res = run.immediate();
+  if (res.ok) notifyHubChange(db);
+  return res;
 }
 
 export function claimNextTask(
@@ -792,7 +850,9 @@ export function reportTask(
     };
   });
 
-  return update.immediate();
+  const res = update.immediate();
+  if (res.ok) notifyHubChange(db);
+  return res;
 }
 
 export function getTasksByIds(db: Database, workspace: string, taskIds: string[]): TaskRow[] {

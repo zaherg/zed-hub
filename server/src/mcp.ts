@@ -114,9 +114,9 @@ export function createHubMcpServer(opts: { cwd: string; dbPath?: string }) {
     return opts.cwd;
   };
 
-  const resolveGit = async (explicitWorkspace?: string) => {
+  const resolveGit = async (explicitWorkspace?: string, includeHead = false) => {
     const dir = await resolveProjectDir(explicitWorkspace);
-    return getGitContext(dir);
+    return getGitContext(dir, includeHead);
   };
 
   const getProviderName = (): string => {
@@ -217,7 +217,7 @@ export function createHubMcpServer(opts: { cwd: string; dbPath?: string }) {
         .describe("Absolute path to the project/repo root (recommended so all threads share one workspace)"),
     },
     withBoundary(async ({ name, model, workspace }) => {
-      const git = await resolveGit(workspace);
+      const git = await resolveGit(workspace, true);
       const provider = getProviderName();
       const agentName = name?.trim() || buildAutoName(git, "orchestrator", model);
       sessionAgentName = agentName;
@@ -268,7 +268,7 @@ export function createHubMcpServer(opts: { cwd: string; dbPath?: string }) {
         .describe("Absolute path to the project/repo root or worktree (recommended so all threads share one workspace)"),
     },
     withBoundary(async ({ name, model, specialty, workspace }) => {
-      const git = await resolveGit(workspace);
+      const git = await resolveGit(workspace, true);
       const provider = getProviderName();
       const agentName = name?.trim() || buildAutoName(git, "executor", model, specialty);
       sessionAgentName = agentName;
@@ -401,7 +401,6 @@ export function createHubMcpServer(opts: { cwd: string; dbPath?: string }) {
         sessionId: activeSessionId,
         timeoutMs: (timeoutSeconds ?? defaultPollTimeout) * 1000,
         heartbeatMs: 10_000,
-        pollMs: 250,
       });
       if (result.status === "assigned" && result.task.sessionId) {
         activeSessionId = result.task.sessionId;
@@ -424,7 +423,7 @@ export function createHubMcpServer(opts: { cwd: string; dbPath?: string }) {
       workspace: z.string().optional().describe("Optional absolute path to the project/repo root"),
     },
     withBoundary(async ({ taskId, name, status, summary, filesChanged, commitHash, blockers, workspace }) => {
-      const git = await resolveGit(workspace);
+      const git = await resolveGit(workspace, true);
       const res = reportTask(db, {
         workspace: git.workspaceKey,
         taskId,
@@ -514,7 +513,6 @@ export function createHubMcpServer(opts: { cwd: string; dbPath?: string }) {
         questionId,
         sessionId: activeSessionId,
         timeoutMs: (timeoutSeconds ?? defaultPollTimeout) * 1000,
-        pollMs: 250,
       });
       if (result.status === "error") return errorText(result.error);
       return jsonText(result);
@@ -665,7 +663,6 @@ export function createHubMcpServer(opts: { cwd: string; dbPath?: string }) {
         taskIds,
         anyMode,
         timeoutMs: (timeoutSeconds ?? defaultPollTimeout) * 1000,
-        pollMs: 250,
       });
       if (result.status === "error") return errorText(result.error);
       return jsonText(result);
