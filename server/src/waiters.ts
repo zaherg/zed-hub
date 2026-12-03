@@ -1,0 +1,248 @@
+import type { Database } from "bun:sqlite";
+import {
+  claimNextTask,
+  getQuestionById,
+  getSessionStatus,
+  getTasksByIds,
+  listOpenQuestions,
+  touchAgent,
+  type QuestionRow,
+  type TaskRow,
+} from "./db";
+
+function parseJsonOrNull<T>(raw: string | null): T | null {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+export function formatAssignedTask(task: TaskRow) {
+  return {
+    id: task.id,
+    sessionId: task.session_id,
+    title: task.title,
+    instructions: task.instructions,
+    revision: task.revision,
+    reviewFeedback: task.review_feedback,
+    files: parseJsonOrNull<string[]>(task.files_json) ?? [],
+    assignedBy: task.assigned_by,
+  };
+}
+
+export function formatTaskReport(row: TaskRow) {
+  return {
+    taskId: row.id,
+    sessionId: row.session_id,
+    assignee: row.assignee,
+    title: row.title,
+    status: row.status,
+    revision: row.revision,
+    report: parseJsonOrNull<Record<string, unknown>>(row.report_json),
+  };
+}
+
+export function formatOpenQuestion(q: QuestionRow) {
+  return {
+    questionId: q.id,
+    sessionId: q.session_id,
+    taskId: q.task_id,
+    askedBy: q.asked_by,
+    question: q.question,
+    context: q.context,
+  };
+}
+
+function isSessionFinishedForWaiter(
+  sess: ReturnType<typeof getSessionStatus>,
+  watchedSessionId: string | null,
+  startedAt: number,
+): boolean {
+  if (!sess || sess.status !== "done") return false;
+  if (watchedSessionId && sess.session_id === watchedSessionId) {
+    return true;
+  }
+  return sess.updated_at >= startedAt;
+}
+
+export async function awaitTask(
+  db: Database,
+  opts: {
+    workspace: string;
+    name: string;
+    specialty?: string | null;
+    sessionId?: string | null;
+    timeoutMs: number;
+    heartbeatMs?: number;
+    pollMs?: number;
+    signal?: AbortSignal;
+  },
+) {
+  const startedAt = Date.now();
+  const deadline = opts.timeoutMs > 0 ? startedAt + opts.timeoutMs : Infinity;
+  const heartbeatMs = opts.heartbeatMs ?? 20_000;
+  const pollMs = opts.pollMs ?? 300;
+  let lastHeartbeat = 0;
+
+  while (Date.now() < deadline && !opts.signal?.aborted) {
+    const now = Date.now();
+    if (now - lastHeartbeat >= heartbeatMs) {
+      touchAgent(db, opts.workspace, opts.name);
+      lastHeartbeat = now;
+    }
+
+    const task = claimNextTask(db, opts.workspace, opts.name, opts.specialty);
+    if (task) {
+      return { status: "assigned" as const, task: formatAssignedTask(task) };
+    }
+
+    const sess = getSessionStatus(db, opts.workspace);
+    if (isSessionFinishedForWaiter(sess, opts.sessionId ?? null, startedAt)) {
+      return {
+        status: "session_done" as const,
+        sessionId: sess?.session_id ?? null,
+        summary: sess?.summary ?? null,
+        message: "Orchestrator finished the session. Stop looping.",
+      };
+    }
+
+    await Bun.sleep(pollMs);
+  }
+
+  return {
+    status: "idle" as const,
+    message: "No queued tasks arrived before timeout.",
+  };
+}
+
+export async function awaitReports(
+  db: Database,
+  opts: {
+    workspace: string;
+    taskIds: string[];
+    anyMode?: boolean;
+    timeoutMs: number;
+    pollMs?: number;
+    signal?: AbortSignal;
+  },
+) {
+  const uniqueIds = [...new Set(opts.taskIds.map((id) => id.trim()).filter(Boolean))];
+  if (uniqueIds.length === 0) {
+    return {
+      status: "error" as const,
+      error: "At least one task ID is required.",
+      missingTaskIds: [] as string[],
+    };
+  }
+
+  const initialRows = getTasksByIds(db, opts.workspace, uniqueIds);
+  const foundIds = new Set(initialRows.map((r) => r.id));
+  const missingTaskIds = uniqueIds.filter((id) => !foundIds.has(id));
+  if (missingTaskIds.length > 0) {
+    return {
+      status: "error" as const,
+      error: `Task(s) not found in this workspace: ${missingTaskIds.join(", ")}`,
+      missingTaskIds,
+    };
+  }
+
+  const sessionIds = [
+    ...new Set(initialRows.map((r) => r.session_id).filter((s): s is string => Boolean(s))),
+  ];
+  const deadline = opts.timeoutMs > 0 ? Date.now() + opts.timeoutMs : Infinity;
+  const pollMs = opts.pollMs ?? 300;
+  const isFinished = (r: TaskRow) =>
+    r.status === "completed" || r.status === "failed" || r.status === "approved";
+
+  while (Date.now() < deadline && !opts.signal?.aborted) {
+    const openQuestions = listOpenQuestions(db, opts.workspace, {
+      taskIds: uniqueIds,
+      sessionIds,
+    });
+    if (openQuestions.length > 0) {
+      const current = getTasksByIds(db, opts.workspace, uniqueIds);
+      return {
+        status: "question" as const,
+        openQuestions: openQuestions.map(formatOpenQuestion),
+        reports: current.map(formatTaskReport),
+        nextAction:
+          "Answer each question via `answer_question`, then continue waiting for task completion.",
+      };
+    }
+
+    const rows = getTasksByIds(db, opts.workspace, uniqueIds);
+    const ready = opts.anyMode
+      ? rows.some(isFinished)
+      : rows.length === uniqueIds.length && rows.every(isFinished);
+
+    if (ready) {
+      return {
+        status: "done" as const,
+        reports: rows.map(formatTaskReport),
+      };
+    }
+
+    await Bun.sleep(pollMs);
+  }
+
+  const partial = getTasksByIds(db, opts.workspace, uniqueIds);
+  return {
+    status: "pending" as const,
+    message: "Some tasks are still running.",
+    reports: partial.map(formatTaskReport),
+  };
+}
+
+export async function awaitAnswer(
+  db: Database,
+  opts: {
+    workspace: string;
+    questionId: string;
+    sessionId?: string | null;
+    timeoutMs: number;
+    pollMs?: number;
+    signal?: AbortSignal;
+  },
+) {
+  const startedAt = Date.now();
+  const deadline = opts.timeoutMs > 0 ? startedAt + opts.timeoutMs : Infinity;
+  const pollMs = opts.pollMs ?? 300;
+
+  while (Date.now() < deadline && !opts.signal?.aborted) {
+    const q = getQuestionById(db, opts.workspace, opts.questionId);
+    if (!q) {
+      return {
+        status: "error" as const,
+        error: `Question not found: ${opts.questionId}`,
+      };
+    }
+    if (q.status === "answered") {
+      return {
+        status: "answered" as const,
+        questionId: q.id,
+        answer: q.answer,
+        answeredBy: q.answered_by,
+      };
+    }
+
+    const sess = getSessionStatus(db, opts.workspace);
+    const watchedSession = opts.sessionId ?? q.session_id;
+    if (isSessionFinishedForWaiter(sess, watchedSession, startedAt)) {
+      return {
+        status: "session_done" as const,
+        sessionId: sess?.session_id ?? null,
+        summary: sess?.summary ?? null,
+      };
+    }
+
+    await Bun.sleep(pollMs);
+  }
+
+  return {
+    status: "pending" as const,
+    questionId: opts.questionId,
+    message: "Orchestrator has not answered yet.",
+  };
+}

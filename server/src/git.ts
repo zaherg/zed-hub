@@ -1,13 +1,5 @@
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
-
-function canonicalPath(p: string): string {
-  try {
-    return realpathSync(p);
-  } catch {
-    return resolve(p);
-  }
-}
 
 export interface GitContext {
   workspaceKey: string;
@@ -16,6 +8,29 @@ export interface GitContext {
   worktreePath: string;
   isWorktree: boolean;
   headCommit: string | null;
+}
+
+export function assertExistingDirectory(inputPath: string): string {
+  const trimmed = inputPath.trim();
+  if (!trimmed) {
+    throw new Error("Workspace path cannot be empty");
+  }
+  const abs = resolve(trimmed);
+  if (!existsSync(abs)) {
+    throw new Error(`Workspace path does not exist: ${abs}`);
+  }
+  if (!statSync(abs).isDirectory()) {
+    throw new Error(`Workspace path is not a directory: ${abs}`);
+  }
+  return realpathSync(abs);
+}
+
+function canonicalPath(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
 }
 
 function runGit(cwd: string, args: string[]): string | null {
@@ -28,31 +43,54 @@ function runGit(cwd: string, args: string[]): string | null {
   return out.length > 0 ? out : null;
 }
 
-/**
- * Resolves a stable workspace key shared between a main Git repo and all of its
- * Git worktrees (including Zed's per-thread worktrees).
- */
 export function resolveWorkspaceKey(cwd: string): string {
-  const commonDir = runGit(cwd, ["rev-parse", "--git-common-dir"]);
+  const abs = canonicalPath(cwd);
+  const commonDir = runGit(abs, ["rev-parse", "--git-common-dir"]);
   if (commonDir) {
-    return canonicalPath(resolve(cwd, commonDir));
+    return canonicalPath(resolve(abs, commonDir));
   }
-  return canonicalPath(cwd);
+  return abs;
 }
 
 export function getGitContext(cwd: string): GitContext {
   const absCwd = canonicalPath(cwd);
-  const commonDirRaw = runGit(absCwd, ["rev-parse", "--git-common-dir"]);
-  const gitDirRaw = runGit(absCwd, ["rev-parse", "--git-dir"]);
-  const topLevel = canonicalPath(runGit(absCwd, ["rev-parse", "--show-toplevel"]) ?? absCwd);
-  const branch = runGit(absCwd, ["rev-parse", "--abbrev-ref", "HEAD"]);
-  const headCommit = runGit(absCwd, ["rev-parse", "--short", "HEAD"]);
+  const repoPaths = runGit(absCwd, [
+    "rev-parse",
+    "--git-common-dir",
+    "--git-dir",
+    "--show-toplevel",
+  ]);
+
+  let commonDirRaw: string | null = null;
+  let gitDirRaw: string | null = null;
+  let topLevel = absCwd;
+
+  if (repoPaths) {
+    const lines = repoPaths.split("\n");
+    commonDirRaw = lines[0]?.trim() || null;
+    gitDirRaw = lines[1]?.trim() || null;
+    if (lines[2]?.trim()) {
+      topLevel = canonicalPath(lines[2].trim());
+    }
+  }
+
+  let branch: string | null = null;
+  let headCommit: string | null = null;
+  if (commonDirRaw) {
+    const headInfo = runGit(absCwd, ["rev-parse", "--abbrev-ref", "HEAD", "--short", "HEAD"]);
+    if (headInfo) {
+      const lines = headInfo.split("\n");
+      branch = lines[0]?.trim() || null;
+      headCommit = lines[1]?.trim() || null;
+    } else {
+      branch = runGit(absCwd, ["symbolic-ref", "--short", "HEAD"]);
+    }
+  }
 
   const workspaceKey = commonDirRaw ? canonicalPath(resolve(absCwd, commonDirRaw)) : absCwd;
   const gitDir = gitDirRaw ? canonicalPath(resolve(absCwd, gitDirRaw)) : null;
   const isWorktree = Boolean(gitDir && commonDirRaw && gitDir !== workspaceKey);
 
-  // If workspaceKey ends with "/.git", use its parent folder name as repoName.
   const repoName =
     basename(workspaceKey) === ".git"
       ? basename(dirname(workspaceKey))

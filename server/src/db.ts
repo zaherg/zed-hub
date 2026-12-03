@@ -23,6 +23,7 @@ export interface AgentRow {
 export interface TaskRow {
   id: string;
   workspace: string;
+  session_id: string | null;
   assignee: string;
   assigned_by: string | null;
   title: string;
@@ -45,6 +46,7 @@ export interface FileLockRow {
 
 export interface SessionRow {
   workspace: string;
+  session_id: string;
   status: "active" | "done";
   summary: string | null;
   updated_at: number;
@@ -53,6 +55,7 @@ export interface SessionRow {
 export interface QuestionRow {
   id: string;
   workspace: string;
+  session_id: string | null;
   task_id: string | null;
   asked_by: string;
   question: string;
@@ -64,7 +67,11 @@ export interface QuestionRow {
   answered_at: number | null;
 }
 
+export type TransitionResult<T> = { ok: true; value: T } | { ok: false; error: string };
+
 export const DEFAULT_DB_PATH = join(homedir(), ".local", "share", "hub", "hub.db");
+export const DEFAULT_AGENT_STALE_MS = 10 * 60 * 1000;
+export const DEFAULT_LOCK_TTL_MS = 15 * 60 * 1000;
 
 export function openHubDb(dbPath = process.env.HUB_DB_PATH || DEFAULT_DB_PATH): Database {
   if (dbPath !== ":memory:") {
@@ -72,10 +79,14 @@ export function openHubDb(dbPath = process.env.HUB_DB_PATH || DEFAULT_DB_PATH): 
   }
   const db = new Database(dbPath, { create: true });
 
-  db.exec(`
-    PRAGMA journal_mode = WAL;
-    PRAGMA busy_timeout = 5000;
+  // Set busy_timeout before any locking PRAGMA or DDL.
+  db.exec(`PRAGMA busy_timeout = 5000;`);
+  const modeRow = db.query<{ journal_mode: string }, []>(`PRAGMA journal_mode;`).get();
+  if (modeRow?.journal_mode?.toLowerCase() !== "wal") {
+    db.exec(`PRAGMA journal_mode = WAL;`);
+  }
 
+  db.exec(`
     CREATE TABLE IF NOT EXISTS agents (
       workspace TEXT NOT NULL,
       name TEXT NOT NULL,
@@ -93,6 +104,7 @@ export function openHubDb(dbPath = process.env.HUB_DB_PATH || DEFAULT_DB_PATH): 
     CREATE TABLE IF NOT EXISTS tasks (
       id TEXT PRIMARY KEY,
       workspace TEXT NOT NULL,
+      session_id TEXT,
       assignee TEXT NOT NULL,
       assigned_by TEXT,
       title TEXT NOT NULL,
@@ -119,6 +131,7 @@ export function openHubDb(dbPath = process.env.HUB_DB_PATH || DEFAULT_DB_PATH): 
 
     CREATE TABLE IF NOT EXISTS sessions (
       workspace TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL DEFAULT '',
       status TEXT NOT NULL DEFAULT 'active',
       summary TEXT,
       updated_at INTEGER NOT NULL
@@ -127,6 +140,7 @@ export function openHubDb(dbPath = process.env.HUB_DB_PATH || DEFAULT_DB_PATH): 
     CREATE TABLE IF NOT EXISTS questions (
       id TEXT PRIMARY KEY,
       workspace TEXT NOT NULL,
+      session_id TEXT,
       task_id TEXT,
       asked_by TEXT NOT NULL,
       question TEXT NOT NULL,
@@ -142,10 +156,12 @@ export function openHubDb(dbPath = process.env.HUB_DB_PATH || DEFAULT_DB_PATH): 
       ON questions (workspace, status, created_at);
   `);
 
-  // Non-destructive migration for existing hub.db files created before revision columns existed.
   for (const sql of [
     `ALTER TABLE tasks ADD COLUMN revision INTEGER NOT NULL DEFAULT 1`,
     `ALTER TABLE tasks ADD COLUMN review_feedback TEXT`,
+    `ALTER TABLE tasks ADD COLUMN session_id TEXT`,
+    `ALTER TABLE sessions ADD COLUMN session_id TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE questions ADD COLUMN session_id TEXT`,
   ]) {
     try {
       db.exec(sql);
@@ -157,45 +173,127 @@ export function openHubDb(dbPath = process.env.HUB_DB_PATH || DEFAULT_DB_PATH): 
   return db;
 }
 
+export function startSession(db: Database, workspace: string): SessionRow {
+  const run = db.transaction((): SessionRow => {
+    const sessionId = `sess-${crypto.randomUUID().slice(0, 8)}`;
+    const now = Date.now();
+    db.query(
+      `INSERT INTO sessions (workspace, session_id, status, summary, updated_at)
+       VALUES (?, ?, 'active', NULL, ?)
+       ON CONFLICT(workspace) DO UPDATE SET
+         session_id = excluded.session_id,
+         status = 'active',
+         summary = NULL,
+         updated_at = excluded.updated_at`,
+    ).run(workspace, sessionId, now);
+    return { workspace, session_id: sessionId, status: "active", summary: null, updated_at: now };
+  });
+  return run.immediate();
+}
+
+export function getOrCreateActiveSession(db: Database, workspace: string): SessionRow {
+  const current = getSessionStatus(db, workspace);
+  if (current && current.status === "active" && current.session_id) {
+    return current;
+  }
+  return startSession(db, workspace);
+}
+
+export function finishSession(
+  db: Database,
+  workspace: string,
+  summary?: string | null,
+): SessionRow {
+  const run = db.transaction((): SessionRow => {
+    const existing = getSessionStatus(db, workspace);
+    const sessionId = existing?.session_id || `sess-${crypto.randomUUID().slice(0, 8)}`;
+    const now = Date.now();
+    db.query(
+      `INSERT INTO sessions (workspace, session_id, status, summary, updated_at)
+       VALUES (?, ?, 'done', ?, ?)
+       ON CONFLICT(workspace) DO UPDATE SET
+         session_id = excluded.session_id,
+         status = 'done',
+         summary = excluded.summary,
+         updated_at = excluded.updated_at`,
+    ).run(workspace, sessionId, summary ?? null, now);
+    db.query(
+      `UPDATE agents SET status = 'idle', last_seen = ? WHERE workspace = ? AND role = 'orchestrator'`,
+    ).run(now, workspace);
+    return { workspace, session_id: sessionId, status: "done", summary: summary ?? null, updated_at: now };
+  });
+  return run.immediate();
+}
+
+export function getSessionStatus(db: Database, workspace: string): SessionRow | null {
+  return (
+    db
+      .query<SessionRow, [string]>(`SELECT * FROM sessions WHERE workspace = ?`)
+      .get(workspace) ?? null
+  );
+}
+
 export function createQuestion(
   db: Database,
   input: {
     workspace: string;
+    sessionId?: string | null;
     taskId?: string | null;
     askedBy: string;
     question: string;
     context?: string | null;
   },
 ): QuestionRow {
-  const id = `q-${crypto.randomUUID().slice(0, 8)}`;
-  const now = Date.now();
-  db.query(
-    `INSERT INTO questions (
-       id, workspace, task_id, asked_by, question, context, status, answer, answered_by, created_at, answered_at
-     )
-     VALUES (?, ?, ?, ?, ?, ?, 'open', NULL, NULL, ?, NULL)`,
-  ).run(
-    id,
-    input.workspace,
-    input.taskId ?? null,
-    input.askedBy,
-    input.question,
-    input.context ?? null,
-    now,
-  );
-  return {
-    id,
-    workspace: input.workspace,
-    task_id: input.taskId ?? null,
-    asked_by: input.askedBy,
-    question: input.question,
-    context: input.context ?? null,
-    status: "open",
-    answer: null,
-    answered_by: null,
-    created_at: now,
-    answered_at: null,
-  };
+  const run = db.transaction((): QuestionRow => {
+    let resolvedSessionId = input.sessionId ?? null;
+    if (!resolvedSessionId && input.taskId) {
+      const taskRow = db
+        .query<{ session_id: string | null }, [string, string]>(
+          `SELECT session_id FROM tasks WHERE id = ? AND workspace = ?`,
+        )
+        .get(input.taskId, input.workspace);
+      resolvedSessionId = taskRow?.session_id ?? null;
+    }
+    if (!resolvedSessionId) {
+      const sess = getSessionStatus(db, input.workspace);
+      if (sess?.status === "active") {
+        resolvedSessionId = sess.session_id || null;
+      }
+    }
+
+    const id = `q-${crypto.randomUUID().slice(0, 8)}`;
+    const now = Date.now();
+    db.query(
+      `INSERT INTO questions (
+         id, workspace, session_id, task_id, asked_by, question, context, status, answer, answered_by, created_at, answered_at
+       )
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'open', NULL, NULL, ?, NULL)`,
+    ).run(
+      id,
+      input.workspace,
+      resolvedSessionId,
+      input.taskId ?? null,
+      input.askedBy,
+      input.question,
+      input.context ?? null,
+      now,
+    );
+    return {
+      id,
+      workspace: input.workspace,
+      session_id: resolvedSessionId,
+      task_id: input.taskId ?? null,
+      asked_by: input.askedBy,
+      question: input.question,
+      context: input.context ?? null,
+      status: "open",
+      answer: null,
+      answered_by: null,
+      created_at: now,
+      answered_at: null,
+    };
+  });
+  return run.immediate();
 }
 
 export function answerQuestion(
@@ -245,95 +343,91 @@ export function getQuestionById(
   );
 }
 
-export function listOpenQuestions(db: Database, workspace?: string): QuestionRow[] {
-  if (workspace) {
-    return db
-      .query<QuestionRow, [string]>(
-        `SELECT * FROM questions WHERE workspace = ? AND status = 'open' ORDER BY created_at ASC`,
-      )
-      .all(workspace);
-  }
-  return db
-    .query<QuestionRow, []>(
-      `SELECT * FROM questions WHERE status = 'open' ORDER BY created_at ASC`,
-    )
-    .all();
-}
-
-export function setSessionStatus(
+export function listOpenQuestions(
   db: Database,
-  workspace: string,
-  status: "active" | "done",
-  summary?: string | null,
-): SessionRow {
-  const now = Date.now();
-  db.query(
-    `INSERT INTO sessions (workspace, status, summary, updated_at)
-     VALUES (?, ?, ?, ?)
-     ON CONFLICT(workspace) DO UPDATE SET
-       status = excluded.status,
-       summary = excluded.summary,
-       updated_at = excluded.updated_at`,
-  ).run(workspace, status, summary ?? null, now);
-  return { workspace, status, summary: summary ?? null, updated_at: now };
-}
+  workspace?: string,
+  filter?: { taskIds?: string[]; sessionIds?: string[] },
+): QuestionRow[] {
+  const all = workspace
+    ? db
+        .query<QuestionRow, [string]>(
+          `SELECT * FROM questions WHERE workspace = ? AND status = 'open' ORDER BY created_at ASC`,
+        )
+        .all(workspace)
+    : db
+        .query<QuestionRow, []>(
+          `SELECT * FROM questions WHERE status = 'open' ORDER BY created_at ASC`,
+        )
+        .all();
 
-export function getSessionStatus(db: Database, workspace: string): SessionRow | null {
-  return (
-    db
-      .query<SessionRow, [string]>(`SELECT * FROM sessions WHERE workspace = ?`)
-      .get(workspace) ?? null
-  );
+  if (!filter) return all;
+  const taskSet = filter.taskIds ? new Set(filter.taskIds) : null;
+  const sessionSet = filter.sessionIds ? new Set(filter.sessionIds.filter(Boolean)) : null;
+
+  return all.filter((q) => {
+    if (q.task_id) {
+      return taskSet ? taskSet.has(q.task_id) : true;
+    }
+    if (sessionSet && sessionSet.size > 0) {
+      return Boolean(q.session_id && sessionSet.has(q.session_id));
+    }
+    return false;
+  });
 }
 
 export function upsertAgent(
   db: Database,
   agent: Omit<AgentRow, "last_seen" | "status"> & { status?: AgentStatus },
 ): AgentRow {
-  const now = Date.now();
-  const status = agent.status ?? "idle";
-  db.query(
-    `INSERT INTO agents (
-       workspace, name, role, provider, model, specialty, branch, worktree_path, status, last_seen
-     )
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(workspace, name) DO UPDATE SET
-       role = excluded.role,
-       provider = excluded.provider,
-       model = excluded.model,
-       specialty = excluded.specialty,
-       branch = excluded.branch,
-       worktree_path = excluded.worktree_path,
-       status = excluded.status,
-       last_seen = excluded.last_seen`,
-  ).run(
-    agent.workspace,
-    agent.name,
-    agent.role,
-    agent.provider,
-    agent.model,
-    agent.specialty,
-    agent.branch,
-    agent.worktree_path,
-    status,
-    now,
-  );
-
-  return { ...agent, status, last_seen: now };
+  const run = db.transaction((): AgentRow => {
+    const now = Date.now();
+    const status = agent.status ?? "idle";
+    db.query(
+      `INSERT INTO agents (
+         workspace, name, role, provider, model, specialty, branch, worktree_path, status, last_seen
+       )
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(workspace, name) DO UPDATE SET
+         role = excluded.role,
+         provider = excluded.provider,
+         model = excluded.model,
+         specialty = excluded.specialty,
+         branch = excluded.branch,
+         worktree_path = excluded.worktree_path,
+         status = excluded.status,
+         last_seen = excluded.last_seen`,
+    ).run(
+      agent.workspace,
+      agent.name,
+      agent.role,
+      agent.provider,
+      agent.model,
+      agent.specialty,
+      agent.branch,
+      agent.worktree_path,
+      status,
+      now,
+    );
+    return { ...agent, status, last_seen: now };
+  });
+  return run.immediate();
 }
 
 export function touchAgent(db: Database, workspace: string, name: string): void {
-  db.query(`UPDATE agents SET last_seen = ? WHERE workspace = ? AND name = ?`).run(
-    Date.now(),
-    workspace,
-    name,
-  );
+  const run = db.transaction(() => {
+    db.query(`UPDATE agents SET last_seen = ? WHERE workspace = ? AND name = ?`).run(
+      Date.now(),
+      workspace,
+      name,
+    );
+  });
+  run.immediate();
 }
 
 export function listAgents(
   db: Database,
   workspace?: string,
-  staleAfterMs = 10 * 60 * 1000,
+  staleAfterMs = DEFAULT_AGENT_STALE_MS,
   includeStale = false,
 ): Array<AgentRow & { stale: boolean }> {
   const rows = workspace
@@ -355,6 +449,7 @@ export function createTask(
   db: Database,
   input: {
     workspace: string;
+    sessionId?: string | null;
     assignee: string;
     assignedBy?: string;
     title: string;
@@ -362,48 +457,50 @@ export function createTask(
     files?: string[];
   },
 ): TaskRow {
-  const id = `task-${crypto.randomUUID().slice(0, 8)}`;
-  const now = Date.now();
-  const filesJson = input.files && input.files.length > 0 ? JSON.stringify(input.files) : null;
+  const run = db.transaction((): TaskRow => {
+    const id = `task-${crypto.randomUUID().slice(0, 8)}`;
+    const now = Date.now();
+    const filesJson = input.files && input.files.length > 0 ? JSON.stringify(input.files) : null;
+    const sessionId = input.sessionId ?? getOrCreateActiveSession(db, input.workspace).session_id;
 
-  db.query(
-    `INSERT INTO tasks (
-       id, workspace, assignee, assigned_by, title, instructions, files_json, status, report_json, revision, review_feedback, created_at, updated_at
-     )
-     VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', NULL, 1, NULL, ?, ?)`,
-  ).run(
-    id,
-    input.workspace,
-    input.assignee,
-    input.assignedBy ?? null,
-    input.title,
-    input.instructions,
-    filesJson,
-    now,
-    now,
-  );
+    db.query(
+      `INSERT INTO tasks (
+         id, workspace, session_id, assignee, assigned_by, title, instructions, files_json, status, report_json, revision, review_feedback, created_at, updated_at
+       )
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', NULL, 1, NULL, ?, ?)`,
+    ).run(
+      id,
+      input.workspace,
+      sessionId,
+      input.assignee,
+      input.assignedBy ?? null,
+      input.title,
+      input.instructions,
+      filesJson,
+      now,
+      now,
+    );
 
-  return {
-    id,
-    workspace: input.workspace,
-    assignee: input.assignee,
-    assigned_by: input.assignedBy ?? null,
-    title: input.title,
-    instructions: input.instructions,
-    files_json: filesJson,
-    status: "queued",
-    report_json: null,
-    revision: 1,
-    review_feedback: null,
-    created_at: now,
-    updated_at: now,
-  };
+    return {
+      id,
+      workspace: input.workspace,
+      session_id: sessionId,
+      assignee: input.assignee,
+      assigned_by: input.assignedBy ?? null,
+      title: input.title,
+      instructions: input.instructions,
+      files_json: filesJson,
+      status: "queued",
+      report_json: null,
+      revision: 1,
+      review_feedback: null,
+      created_at: now,
+      updated_at: now,
+    };
+  });
+  return run.immediate();
 }
 
-/**
- * Orchestrator requests changes on a completed/failed task, incrementing its
- * revision and re-queuing it for the same executor (or a specified assignee).
- */
 export function requestTaskChanges(
   db: Database,
   input: {
@@ -413,14 +510,22 @@ export function requestTaskChanges(
     files?: string[];
     assignee?: string;
   },
-): TaskRow | null {
-  const run = db.transaction((): TaskRow | null => {
+): TransitionResult<TaskRow> {
+  const run = db.transaction((): TransitionResult<TaskRow> => {
     const existing = db
       .query<TaskRow, [string, string]>(
         `SELECT * FROM tasks WHERE id = ? AND workspace = ?`,
       )
       .get(input.taskId, input.workspace);
-    if (!existing) return null;
+    if (!existing) {
+      return { ok: false, error: `Task not found in this workspace: ${input.taskId}` };
+    }
+    if (existing.status !== "completed" && existing.status !== "failed") {
+      return {
+        ok: false,
+        error: `Cannot request changes on task ${input.taskId} in status "${existing.status}" (must be "completed" or "failed")`,
+      };
+    }
 
     const now = Date.now();
     const nextRevision = (existing.revision ?? 1) + 1;
@@ -433,6 +538,7 @@ export function requestTaskChanges(
        SET assignee = ?,
            files_json = ?,
            status = 'queued',
+           report_json = NULL,
            revision = ?,
            review_feedback = ?,
            updated_at = ?
@@ -440,13 +546,17 @@ export function requestTaskChanges(
     ).run(nextAssignee, nextFilesJson, nextRevision, input.feedback, now, input.taskId);
 
     return {
-      ...existing,
-      assignee: nextAssignee,
-      files_json: nextFilesJson,
-      status: "queued",
-      revision: nextRevision,
-      review_feedback: input.feedback,
-      updated_at: now,
+      ok: true,
+      value: {
+        ...existing,
+        assignee: nextAssignee,
+        files_json: nextFilesJson,
+        status: "queued",
+        report_json: null,
+        revision: nextRevision,
+        review_feedback: input.feedback,
+        updated_at: now,
+      },
     };
   });
 
@@ -460,14 +570,22 @@ export function approveTask(
     taskId: string;
     notes?: string;
   },
-): TaskRow | null {
-  const run = db.transaction((): TaskRow | null => {
+): TransitionResult<TaskRow> {
+  const run = db.transaction((): TransitionResult<TaskRow> => {
     const existing = db
       .query<TaskRow, [string, string]>(
         `SELECT * FROM tasks WHERE id = ? AND workspace = ?`,
       )
       .get(input.taskId, input.workspace);
-    if (!existing) return null;
+    if (!existing) {
+      return { ok: false, error: `Task not found in this workspace: ${input.taskId}` };
+    }
+    if (existing.status !== "completed") {
+      return {
+        ok: false,
+        error: `Cannot approve task ${input.taskId} in status "${existing.status}" (must be "completed")`,
+      };
+    }
 
     const now = Date.now();
     db.query(
@@ -475,20 +593,81 @@ export function approveTask(
     ).run(input.notes ?? null, now, input.taskId);
 
     return {
-      ...existing,
-      status: "approved",
-      review_feedback: input.notes ?? null,
-      updated_at: now,
+      ok: true,
+      value: {
+        ...existing,
+        status: "approved",
+        review_feedback: input.notes ?? null,
+        updated_at: now,
+      },
     };
   });
 
   return run.immediate();
 }
 
-/**
- * Atomically claims the oldest queued task assigned directly to `assignee`,
- * matching `specialty` (case-insensitive), or wildcard `"*"` (any executor).
- */
+export function requeueTask(
+  db: Database,
+  input: {
+    workspace: string;
+    taskId: string;
+    assignee?: string;
+    reason?: string;
+  },
+): TransitionResult<TaskRow> {
+  const run = db.transaction((): TransitionResult<TaskRow> => {
+    const existing = db
+      .query<TaskRow, [string, string]>(
+        `SELECT * FROM tasks WHERE id = ? AND workspace = ?`,
+      )
+      .get(input.taskId, input.workspace);
+    if (!existing) {
+      return { ok: false, error: `Task not found in this workspace: ${input.taskId}` };
+    }
+    if (existing.status !== "in_progress" && existing.status !== "failed") {
+      return {
+        ok: false,
+        error: `Cannot requeue task ${input.taskId} in status "${existing.status}" (must be "in_progress" or "failed")`,
+      };
+    }
+
+    const now = Date.now();
+    const nextAssignee = input.assignee?.trim() || "*";
+
+    db.query(`DELETE FROM file_locks WHERE workspace = ? AND owner = ?`).run(
+      input.workspace,
+      existing.assignee,
+    );
+    db.query(`UPDATE agents SET status = 'idle' WHERE workspace = ? AND name = ?`).run(
+      input.workspace,
+      existing.assignee,
+    );
+    db.query(
+      `UPDATE tasks
+       SET assignee = ?,
+           status = 'queued',
+           report_json = NULL,
+           review_feedback = COALESCE(?, review_feedback),
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(nextAssignee, input.reason ?? null, now, input.taskId);
+
+    return {
+      ok: true,
+      value: {
+        ...existing,
+        assignee: nextAssignee,
+        status: "queued",
+        report_json: null,
+        review_feedback: input.reason ?? existing.review_feedback,
+        updated_at: now,
+      },
+    };
+  });
+
+  return run.immediate();
+}
+
 export function claimNextTask(
   db: Database,
   workspace: string,
@@ -497,7 +676,6 @@ export function claimNextTask(
 ): TaskRow | null {
   const specLower = specialty?.trim().toLowerCase() || null;
 
-  // Fast read-only check first to avoid acquiring a write lock when idle.
   const pending = db
     .query<{ id: string }, [string, string, string | null, string | null]>(
       `SELECT id FROM tasks
@@ -543,7 +721,6 @@ export function claimNextTask(
     return { ...task, assignee, status: "in_progress", updated_at: now };
   });
 
-  // BEGIN IMMEDIATE honors busy_timeout and prevents SQLITE_BUSY upgrade deadlocks.
   return claim.immediate();
 }
 
@@ -560,15 +737,23 @@ export function reportTask(
     filesChanged?: string[];
     blockers?: string;
   },
-): TaskRow | null {
-  const update = db.transaction((): TaskRow | null => {
+): TransitionResult<TaskRow> {
+  const update = db.transaction((): TransitionResult<TaskRow> => {
     const existing = db
       .query<TaskRow, [string, string]>(
         `SELECT * FROM tasks WHERE id = ? AND workspace = ?`,
       )
       .get(input.taskId, input.workspace);
 
-    if (!existing) return null;
+    if (!existing) {
+      return { ok: false, error: `Task not found in this workspace: ${input.taskId}` };
+    }
+    if (existing.status !== "in_progress") {
+      return {
+        ok: false,
+        error: `Cannot report result on task ${input.taskId} in status "${existing.status}" (must be "in_progress")`,
+      };
+    }
 
     const now = Date.now();
     const reportJson = JSON.stringify({
@@ -597,10 +782,13 @@ export function reportTask(
     );
 
     return {
-      ...existing,
-      status: input.status,
-      report_json: reportJson,
-      updated_at: now,
+      ok: true,
+      value: {
+        ...existing,
+        status: input.status,
+        report_json: reportJson,
+        updated_at: now,
+      },
     };
   });
 
@@ -608,13 +796,14 @@ export function reportTask(
 }
 
 export function getTasksByIds(db: Database, workspace: string, taskIds: string[]): TaskRow[] {
-  if (taskIds.length === 0) return [];
-  const placeholders = taskIds.map(() => "?").join(",");
+  const uniqueIds = [...new Set(taskIds)];
+  if (uniqueIds.length === 0) return [];
+  const placeholders = uniqueIds.map(() => "?").join(",");
   return db
     .query<TaskRow, string[]>(
       `SELECT * FROM tasks WHERE workspace = ? AND id IN (${placeholders}) ORDER BY created_at ASC`,
     )
-    .all(workspace, ...taskIds);
+    .all(workspace, ...uniqueIds);
 }
 
 export function listTasks(db: Database, workspace?: string, limit = 30): TaskRow[] {
@@ -635,10 +824,26 @@ export function claimFiles(
   workspace: string,
   owner: string,
   files: string[],
+  opts?: { lockTtlMs?: number; agentStaleMs?: number },
 ): { acquired: string[]; conflicts: Array<{ file: string; owner: string }> } {
+  const lockTtlMs = opts?.lockTtlMs ?? DEFAULT_LOCK_TTL_MS;
+  const agentStaleMs = opts?.agentStaleMs ?? DEFAULT_AGENT_STALE_MS;
+
   const run = db.transaction(() => {
+    const now = Date.now();
+    // Reap expired locks or locks owned by stale/crashed agents before checking conflicts.
+    db.query(
+      `DELETE FROM file_locks
+       WHERE workspace = ?
+         AND (
+           locked_at < ?
+           OR owner IN (SELECT name FROM agents WHERE workspace = ? AND last_seen < ?)
+         )`,
+    ).run(workspace, now - lockTtlMs, workspace, now - agentStaleMs);
+
+    const uniqueFiles = [...new Set(files)];
     const conflicts: Array<{ file: string; owner: string }> = [];
-    for (const file of files) {
+    for (const file of uniqueFiles) {
       const row = db
         .query<FileLockRow, [string, string]>(
           `SELECT * FROM file_locks WHERE workspace = ? AND file_path = ?`,
@@ -652,15 +857,14 @@ export function claimFiles(
       return { acquired: [], conflicts };
     }
 
-    const now = Date.now();
-    for (const file of files) {
+    for (const file of uniqueFiles) {
       db.query(
         `INSERT INTO file_locks (workspace, file_path, owner, locked_at)
          VALUES (?, ?, ?, ?)
          ON CONFLICT(workspace, file_path) DO UPDATE SET locked_at = excluded.locked_at`,
       ).run(workspace, file, owner, now);
     }
-    return { acquired: files, conflicts: [] };
+    return { acquired: uniqueFiles, conflicts: [] };
   });
 
   return run.immediate();
@@ -672,18 +876,21 @@ export function releaseFiles(
   owner: string,
   files?: string[],
 ): number {
-  if (!files || files.length === 0) {
-    return db
-      .query(`DELETE FROM file_locks WHERE workspace = ? AND owner = ?`)
-      .run(workspace, owner).changes;
-  }
-  let removed = 0;
-  for (const file of files) {
-    removed += db
-      .query(`DELETE FROM file_locks WHERE workspace = ? AND owner = ? AND file_path = ?`)
-      .run(workspace, owner, file).changes;
-  }
-  return removed;
+  const run = db.transaction(() => {
+    if (!files || files.length === 0) {
+      return db
+        .query(`DELETE FROM file_locks WHERE workspace = ? AND owner = ?`)
+        .run(workspace, owner).changes;
+    }
+    let removed = 0;
+    for (const file of files) {
+      removed += db
+        .query(`DELETE FROM file_locks WHERE workspace = ? AND owner = ? AND file_path = ?`)
+        .run(workspace, owner, file).changes;
+    }
+    return removed;
+  });
+  return run.immediate();
 }
 
 export function listFileLocks(db: Database, workspace?: string): FileLockRow[] {
@@ -700,13 +907,16 @@ export function listFileLocks(db: Database, workspace?: string): FileLockRow[] {
 }
 
 export function resetWorkspace(db: Database, workspace?: string): void {
-  if (workspace) {
-    db.query(`DELETE FROM tasks WHERE workspace = ?`).run(workspace);
-    db.query(`DELETE FROM agents WHERE workspace = ?`).run(workspace);
-    db.query(`DELETE FROM file_locks WHERE workspace = ?`).run(workspace);
-    db.query(`DELETE FROM sessions WHERE workspace = ?`).run(workspace);
-    db.query(`DELETE FROM questions WHERE workspace = ?`).run(workspace);
-  } else {
-    db.exec(`DELETE FROM tasks; DELETE FROM agents; DELETE FROM file_locks; DELETE FROM sessions; DELETE FROM questions;`);
-  }
+  const run = db.transaction(() => {
+    if (workspace) {
+      db.query(`DELETE FROM tasks WHERE workspace = ?`).run(workspace);
+      db.query(`DELETE FROM agents WHERE workspace = ?`).run(workspace);
+      db.query(`DELETE FROM file_locks WHERE workspace = ?`).run(workspace);
+      db.query(`DELETE FROM sessions WHERE workspace = ?`).run(workspace);
+      db.query(`DELETE FROM questions WHERE workspace = ?`).run(workspace);
+    } else {
+      db.exec(`DELETE FROM tasks; DELETE FROM agents; DELETE FROM file_locks; DELETE FROM sessions; DELETE FROM questions;`);
+    }
+  });
+  run.immediate();
 }

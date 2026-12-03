@@ -49,6 +49,17 @@ struct HubSettings {
     db_path: Option<String>,
 }
 
+fn strip_frontmatter(raw: &str) -> &str {
+    let trimmed = raw.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("---") {
+        if let Some(end) = rest.find("\n---") {
+            let after = &rest[end + 4..];
+            return after.trim_start_matches(['\r', '\n']);
+        }
+    }
+    raw
+}
+
 struct HubExtension;
 
 impl zed::Extension for HubExtension {
@@ -156,14 +167,11 @@ impl zed::Extension for HubExtension {
 
         match command.name.as_str() {
             "orch" => {
+                let body = strip_frontmatter(include_str!("../skills/orch/SKILL.md"));
                 let text = if joined.is_empty() {
-                    include_str!("../skills/orch/SKILL.md").to_string()
+                    body.to_string()
                 } else {
-                    format!(
-                        "{}\n\nGoal from user:\n{}",
-                        include_str!("../skills/orch/SKILL.md"),
-                        joined
-                    )
+                    format!("{}\n\nGoal from user:\n{}", body, joined)
                 };
                 let label = if joined.is_empty() {
                     "Hub: Orchestrator".to_string()
@@ -179,14 +187,11 @@ impl zed::Extension for HubExtension {
                 })
             }
             "exec" => {
+                let body = strip_frontmatter(include_str!("../skills/exec/SKILL.md"));
                 let text = if joined.is_empty() {
-                    include_str!("../skills/exec/SKILL.md").to_string()
+                    body.to_string()
                 } else {
-                    format!(
-                        "{}\n\nSpecialty tag: \"{}\"",
-                        include_str!("../skills/exec/SKILL.md"),
-                        joined
-                    )
+                    format!("{}\n\nSpecialty tag: \"{}\"", body, joined)
                 };
                 let label = if joined.is_empty() {
                     "Hub: Executor".to_string()

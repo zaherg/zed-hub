@@ -129,8 +129,9 @@ describe("end-to-end MCP orchestrator + 2 parallel executors", () => {
 
       const name1 = reg1.registered.name as string;
       const name2 = reg2.registered.name as string;
-      expect(name1).toBe("exec-backend");
-      expect(name2).toBe("exec-tests");
+      expect(name1.startsWith("exec-backend-")).toBe(true);
+      expect(name2.startsWith("exec-tests-")).toBe(true);
+      expect(name1).not.toBe(name2);
 
       // 2. Both executors start waiting concurrently
       const wait1Promise = exec1.callTool({
@@ -563,6 +564,172 @@ describe("end-to-end MCP orchestrator + 2 parallel executors", () => {
       expect(approved.revision).toBe(2);
     } finally {
       await Promise.all([orch.close(), exec.close()]);
+    }
+  });
+
+  test("repro P0 bugs: unique executor names, missing taskIds fail fast, stale done/questions do not hijack new sessions, bad workspace rejected", async () => {
+    const repoDir = makeTempDir("hub-p0-");
+    const dbPath = join(repoDir, "hub.db");
+    const cliPath = join(import.meta.dir, "..", "src", "cli.ts");
+
+    const orch = await connectClient("antigravity", repoDir, dbPath);
+    const execA = await connectClient("deepseek", repoDir, dbPath);
+    const execB = await connectClient("deepseek", repoDir, dbPath);
+
+    try {
+      // 1. Two identical executors on same repo must NOT collide on auto-generated name
+      const regA = parseToolJson(
+        await execA.callTool({
+          name: "become_executor",
+          arguments: { model: "deepseek-flash", workspace: repoDir },
+        }),
+      );
+      const regB = parseToolJson(
+        await execB.callTool({
+          name: "become_executor",
+          arguments: { model: "deepseek-flash", workspace: repoDir },
+        }),
+      );
+      expect(regA.registered.name).not.toBe(regB.registered.name);
+
+      // 2. Nonexistent workspace must fail at the boundary instead of creating a ghost workspace
+      const badWs = await orch.callTool({
+        name: "become_orchestrator",
+        arguments: { workspace: join(repoDir, "does-not-exist") },
+      });
+      expect(badWs.isError).toBe(true);
+
+      // 3. Stale session_done from a prior run must NOT kill a brand-new executor calling wait_for_task
+      await orch.callTool({ name: "become_orchestrator", arguments: { workspace: repoDir } });
+      await orch.callTool({ name: "finish_session", arguments: { summary: "old run", workspace: repoDir } });
+
+      // Ask an abandoned question in the old run too
+      await execA.callTool({
+        name: "ask_orchestrator",
+        arguments: { name: regA.registered.name, question: "old abandoned question", workspace: repoDir },
+      });
+
+      // Now a fresh wait_for_task with short timeout should return idle (not old session_done)
+      const waitIdle = parseToolJson(
+        await execB.callTool({
+          name: "wait_for_task",
+          arguments: { name: regB.registered.name, timeoutSeconds: 1, workspace: repoDir },
+        }),
+      );
+      expect(waitIdle.status).toBe("idle");
+
+      // 4. Start new orchestrator session, assign task, and confirm old abandoned question does NOT hijack await-reports
+      await orch.callTool({ name: "become_orchestrator", arguments: { workspace: repoDir } });
+      const t = parseToolJson(
+        await orch.callTool({
+          name: "assign_task",
+          arguments: {
+            assignee: regB.registered.name,
+            title: "Fresh task",
+            instructions: "Do fresh work",
+            workspace: repoDir,
+          },
+        }),
+      );
+
+      // Duplicate taskIds (--tasks id,id) and --flag=value syntax must work cleanly
+      const awaitDup = Bun.spawn(
+        [
+          process.execPath,
+          "run",
+          cliPath,
+          "await-reports",
+          `--tasks=${t.taskId},${t.taskId}`,
+          `--cwd=${repoDir}`,
+          `--db=${dbPath}`,
+          "--timeout=5",
+        ],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+
+      // Complete the task (note: claim first so state machine allows report_result!)
+      await execB.callTool({
+        name: "wait_for_task",
+        arguments: { name: regB.registered.name, timeoutSeconds: 5, workspace: repoDir },
+      });
+      // Illegal transition: request_changes on in_progress task must error
+      const illegalChanges = await orch.callTool({
+        name: "request_changes",
+        arguments: { taskId: t.taskId, feedback: "too early", workspace: repoDir },
+      });
+      expect(illegalChanges.isError).toBe(true);
+
+      await execB.callTool({
+        name: "report_result",
+        arguments: {
+          taskId: t.taskId,
+          name: regB.registered.name,
+          status: "completed",
+          summary: "Done cleanly",
+          workspace: repoDir,
+        },
+      });
+
+      const dupOut = JSON.parse(await new Response(awaitDup.stdout).text());
+      expect(await awaitDup.exited).toBe(0);
+      expect(dupOut.status).toBe("done");
+
+      // 5. Missing taskId must fail fast instead of hanging forever
+      const missingProc = Bun.spawn(
+        [process.execPath, "run", cliPath, "await-reports", "--tasks", "task-doesnotexist", "--cwd", repoDir, "--db", dbPath],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      expect(await missingProc.exited).not.toBe(0);
+
+      // 6. Stale lock reaping and requeue_task recovery for crashed executor
+      const stuckTask = parseToolJson(
+        await orch.callTool({
+          name: "assign_task",
+          arguments: {
+            assignee: regA.registered.name,
+            title: "Stuck task",
+            instructions: "Simulate crash",
+            workspace: repoDir,
+          },
+        }),
+      );
+      await execA.callTool({
+        name: "wait_for_task",
+        arguments: { name: regA.registered.name, timeoutSeconds: 5, workspace: repoDir },
+      });
+      await execA.callTool({
+        name: "claim_files",
+        arguments: { name: regA.registered.name, files: ["src/stuck.ts"], workspace: repoDir },
+      });
+
+      // Orchestrator recovers the stuck task with requeue_task (releases execA's locks!)
+      const requeued = parseToolJson(
+        await orch.callTool({
+          name: "requeue_task",
+          arguments: { taskId: stuckTask.taskId, assignee: regB.registered.name, reason: "execA crashed", workspace: repoDir },
+        }),
+      );
+      expect(requeued.status).toBe("queued");
+
+      // execB can now lock src/stuck.ts and claim the requeued task
+      const lockB = parseToolJson(
+        await execB.callTool({
+          name: "claim_files",
+          arguments: { name: regB.registered.name, files: ["src/stuck.ts"], workspace: repoDir },
+        }),
+      );
+      expect(lockB.acquired).toEqual(["src/stuck.ts"]);
+
+      const reclaimed = parseToolJson(
+        await execB.callTool({
+          name: "wait_for_task",
+          arguments: { name: regB.registered.name, timeoutSeconds: 5, workspace: repoDir },
+        }),
+      );
+      expect(reclaimed.status).toBe("assigned");
+      expect(reclaimed.task.id).toBe(stuckTask.taskId);
+    } finally {
+      await Promise.all([orch.close(), execA.close(), execB.close()]);
     }
   });
 });

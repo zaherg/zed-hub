@@ -1,20 +1,22 @@
-# Hub Setup
+# Hub setup
 
-Hub coordinates multiple Zed Agent Panel threads (official `agy acp` threads, Zed Native Agent, and any other ACP agent configured in Zed) using a shared local SQLite-backed MCP server.
+Hub coordinates multiple Zed Agent Panel and ACP threads through one local SQLite MCP server.
 
-## Quick Start
+## Quick start
 
-1. Build the local Bun CLI binary (if not already built):
-   ```bash
-   bun install --cwd server
-   bun run --cwd server build
-   ```
-2. (Optional) Install the `/orch` and `/exec` skills for `agy acp` and `.agents/skills`-compatible ACP agents:
-   ```bash
-   ./server/dist/hub install-skills
-   ```
-3. In Zed's Threads Sidebar (either order works thanks to zero-timeout `hub await` / `hub await-reports`):
-   - Run `$exec` in executor thread(s) (use `$exec` instead of `/exec` in `antigravity-acp` and external ACP threads, since Zed reserves leading `/` for ACP-declared commands).
-   - Run `$orch <goal>` in your orchestrator thread.
+1. Build the local Bun binary if it is not built yet:
 
-All settings below are optional; by default the extension launches the compiled `server/dist/hub` binary directly.
+```bash
+bun install --cwd server
+bun run --cwd server build
+```
+
+2. Install the `$orch` and `$exec` skills into `~/.gemini/config/skills` and `~/.agents/skills`:
+
+```bash
+./server/dist/hub install-skills
+```
+
+3. For external ACP agents such as `antigravity-acp`, add `"hub"` directly under `"context_servers"` in `~/.config/zed/settings.json` and open a new ACP thread.
+
+4. Start `$exec` in executor threads and `$orch <goal>` in your orchestrator thread in either order.
