@@ -1,0 +1,455 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { claimFiles, claimNextTask, createTask, openHubDb, releaseFiles } from "../src/db";
+import { getGitContext, resolveWorkspaceKey } from "../src/git";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("git workspace key across worktrees", () => {
+  test("main repo and git worktree resolve to the exact same workspaceKey", () => {
+    const root = makeTempDir("hub-git-");
+    const repo = join(root, "repo");
+    const wt = join(root, "wt-exec");
+
+    expect(Bun.spawnSync(["git", "init", repo]).exitCode).toBe(0);
+    Bun.spawnSync(["git", "-C", repo, "config", "user.email", "test@example.com"]);
+    Bun.spawnSync(["git", "-C", repo, "config", "user.name", "Test"]);
+    writeFileSync(join(repo, "README.md"), "hello\n");
+    Bun.spawnSync(["git", "-C", repo, "add", "."]);
+    expect(Bun.spawnSync(["git", "-C", repo, "commit", "-m", "init"]).exitCode).toBe(0);
+    expect(Bun.spawnSync(["git", "-C", repo, "worktree", "add", "-b", "wt-exec", wt]).exitCode).toBe(0);
+
+    const mainKey = resolveWorkspaceKey(repo);
+    const wtKey = resolveWorkspaceKey(wt);
+    expect(wtKey).toBe(mainKey);
+
+    const wtCtx = getGitContext(wt);
+    expect(wtCtx.isWorktree).toBe(true);
+    expect(wtCtx.branch).toBe("wt-exec");
+  });
+});
+
+describe("db atomic claims & file locks", () => {
+  test("file locks block conflicting executors until released", () => {
+    const dir = makeTempDir("hub-db-");
+    const db = openHubDb(join(dir, "hub.db"));
+
+    const lockA = claimFiles(db, "/repo", "exec-a", ["src/auth.ts"]);
+    expect(lockA.acquired).toEqual(["src/auth.ts"]);
+    expect(lockA.conflicts).toEqual([]);
+
+    const lockB = claimFiles(db, "/repo", "exec-b", ["src/auth.ts", "src/util.ts"]);
+    expect(lockB.acquired).toEqual([]);
+    expect(lockB.conflicts).toEqual([{ file: "src/auth.ts", owner: "exec-a" }]);
+
+    expect(releaseFiles(db, "/repo", "exec-a")).toBe(1);
+
+    const lockBRetry = claimFiles(db, "/repo", "exec-b", ["src/auth.ts"]);
+    expect(lockBRetry.acquired).toEqual(["src/auth.ts"]);
+    db.close();
+  });
+
+  test("wildcard task is claimed once by the first executor", () => {
+    const dir = makeTempDir("hub-claim-");
+    const db = openHubDb(join(dir, "hub.db"));
+
+    const task = createTask(db, {
+      workspace: "/repo",
+      assignee: "*",
+      title: "Add tests",
+      instructions: "Write unit tests",
+    });
+
+    const first = claimNextTask(db, "/repo", "exec-1");
+    const second = claimNextTask(db, "/repo", "exec-2");
+    expect(first?.id).toBe(task.id);
+    expect(first?.assignee).toBe("exec-1");
+    expect(second).toBeNull();
+    db.close();
+  });
+});
+
+describe("end-to-end MCP orchestrator + 2 parallel executors", () => {
+  async function connectClient(clientName: string, cwd: string, dbPath: string) {
+    const cliPath = join(import.meta.dir, "..", "src", "cli.ts");
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: ["run", cliPath, "mcp", "--cwd", cwd, "--db", dbPath],
+      stderr: "pipe",
+    });
+    const client = new Client({ name: clientName, version: "1.0.0" });
+    await client.connect(transport);
+    return client;
+  }
+
+  function parseToolJson(res: Awaited<ReturnType<Client["callTool"]>>) {
+    const content = res.content as Array<{ type: string; text: string }>;
+    return JSON.parse(content[0].text);
+  }
+
+  test("orchestrator dispatches tasks to 2 concurrent executors and receives both reports", async () => {
+    const dir = makeTempDir("hub-e2e-");
+    const dbPath = join(dir, "hub.db");
+
+    const orch = await connectClient("antigravity-neon", dir, dbPath);
+    const exec1 = await connectClient("antigravity-hydrogen", dir, dbPath);
+    const exec2 = await connectClient("deepseek-flash-acp", dir, dbPath);
+
+    try {
+      // 1. Executors register first (no manual names needed)
+      const reg1 = parseToolJson(
+        await exec1.callTool({
+          name: "become_executor",
+          arguments: { model: "gemini-4-hydrogen", specialty: "backend" },
+        }),
+      );
+      const reg2 = parseToolJson(
+        await exec2.callTool({
+          name: "become_executor",
+          arguments: { model: "deepseek-flash", specialty: "tests" },
+        }),
+      );
+
+      const name1 = reg1.registered.name as string;
+      const name2 = reg2.registered.name as string;
+      expect(name1).toBe("exec-backend");
+      expect(name2).toBe("exec-tests");
+
+      // 2. Both executors start waiting concurrently
+      const wait1Promise = exec1.callTool({
+        name: "wait_for_task",
+        arguments: { name: name1, timeoutSeconds: 10 },
+      });
+      const wait2Promise = exec2.callTool({
+        name: "wait_for_task",
+        arguments: { name: name2, timeoutSeconds: 10 },
+      });
+
+      // 3. Orchestrator registers and discovers both executors
+      const regOrch = parseToolJson(
+        await orch.callTool({
+          name: "become_orchestrator",
+          arguments: { model: "gemini-4-neon" },
+        }),
+      );
+      expect(regOrch.onlineExecutors.length).toBe(2);
+
+      // 4. Orchestrator assigns 2 parallel tasks and waits for reports
+      const t1 = parseToolJson(
+        await orch.callTool({
+          name: "assign_task",
+          arguments: {
+            assignee: name1,
+            title: "Refactor auth",
+            instructions: "Update JWT middleware",
+          },
+        }),
+      );
+      const t2 = parseToolJson(
+        await orch.callTool({
+          name: "assign_task",
+          arguments: {
+            assignee: name2,
+            title: "Write auth tests",
+            instructions: "Add unit tests for JWT middleware",
+          },
+        }),
+      );
+
+      const waitReportsPromise = orch.callTool({
+        name: "wait_for_reports",
+        arguments: { taskIds: [t1.taskId, t2.taskId], timeoutSeconds: 10 },
+      });
+
+      // 5. Both executors immediately wake up with their assigned tasks
+      const [assigned1, assigned2] = await Promise.all([wait1Promise, wait2Promise]);
+      const p1 = parseToolJson(assigned1);
+      const p2 = parseToolJson(assigned2);
+      expect(p1.status).toBe("assigned");
+      expect(p1.task.id).toBe(t1.taskId);
+      expect(p2.status).toBe("assigned");
+      expect(p2.task.id).toBe(t2.taskId);
+
+      // 6. Both executors report back
+      await Promise.all([
+        exec1.callTool({
+          name: "report_result",
+          arguments: {
+            taskId: t1.taskId,
+            name: name1,
+            status: "completed",
+            summary: "Refactored JWT middleware cleanly",
+            filesChanged: ["src/auth.ts"],
+          },
+        }),
+        exec2.callTool({
+          name: "report_result",
+          arguments: {
+            taskId: t2.taskId,
+            name: name2,
+            status: "completed",
+            summary: "Added 12 passing unit tests",
+            filesChanged: ["test/auth.test.ts"],
+          },
+        }),
+      ]);
+
+      // 7. Orchestrator receives both reports
+      const reports = parseToolJson(await waitReportsPromise);
+      expect(reports.status).toBe("done");
+      expect(reports.reports.length).toBe(2);
+      expect(reports.reports.every((r: { status: string }) => r.status === "completed")).toBe(true);
+
+      // 8. Verify MCP prompts /orch and /exec are advertised
+      const prompts = await orch.listPrompts();
+      const promptNames = prompts.prompts.map((p) => p.name);
+      expect(promptNames).toContain("orch");
+      expect(promptNames).toContain("exec");
+    } finally {
+      await Promise.all([orch.close(), exec1.close(), exec2.close()]);
+    }
+  });
+
+  test("executor spawned with unrelated cwd (like ~/.config/zed) shares workspace via explicit workspace arg", async () => {
+    const repoDir = makeTempDir("hub-repo-");
+    const unrelatedCwd = makeTempDir("hub-zed-cfg-");
+    const dbPath = join(repoDir, "hub.db");
+
+    const orch = await connectClient("antigravity", repoDir, dbPath);
+    const exec = await connectClient("zed-native", unrelatedCwd, dbPath);
+
+    try {
+      const reg = parseToolJson(
+        await exec.callTool({
+          name: "become_executor",
+          arguments: { model: "deepseek-flash", specialty: "ui", workspace: repoDir },
+        }),
+      );
+      const execName = reg.registered.name as string;
+
+      // Subsequent wait_for_task omits workspace; sessionDir cached from become_executor must stick!
+      const waitPromise = exec.callTool({
+        name: "wait_for_task",
+        arguments: { name: execName, timeoutSeconds: 5 },
+      });
+
+      const task = parseToolJson(
+        await orch.callTool({
+          name: "assign_task",
+          arguments: { assignee: execName, title: "Polish tabs", instructions: "Update tab layout" },
+        }),
+      );
+
+      const claimed = parseToolJson(await waitPromise);
+      expect(claimed.status).toBe("assigned");
+      expect(claimed.task.id).toBe(task.taskId);
+    } finally {
+      await Promise.all([orch.close(), exec.close()]);
+    }
+  });
+
+  test("CLI hub await + hub await-reports (no timeout) + specialty match + finish_session", async () => {
+    const repoDir = makeTempDir("hub-cli-await-");
+    const dbPath = join(repoDir, "hub.db");
+    const cliPath = join(import.meta.dir, "..", "src", "cli.ts");
+
+    const orch = await connectClient("antigravity", repoDir, dbPath);
+    const exec = await connectClient("deepseek", repoDir, dbPath);
+
+    try {
+      const reg = parseToolJson(
+        await exec.callTool({
+          name: "become_executor",
+          arguments: { model: "deepseek-flash", specialty: "ui", workspace: repoDir },
+        }),
+      );
+      expect(reg.awaitCommand).toContain("await");
+
+      // Start `hub await` (infinite default timeout) as a real background subprocess
+      const awaitProc = Bun.spawn(
+        [process.execPath, "run", cliPath, "await", "--name", reg.registered.name, "--specialty", "ui", "--cwd", repoDir, "--db", dbPath],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+
+      // Orchestrator assigns by specialty ("ui") instead of exact name!
+      const t = parseToolJson(
+        await orch.callTool({
+          name: "assign_task",
+          arguments: { assignee: "ui", title: "Split settings tabs", instructions: "Create segmented settings", workspace: repoDir },
+        }),
+      );
+
+      // `hub await` wakes up immediately and prints the assigned task JSON
+      const awaitOut = JSON.parse(await new Response(awaitProc.stdout).text());
+      expect(await awaitProc.exited).toBe(0);
+      expect(awaitOut.status).toBe("assigned");
+      expect(awaitOut.task.id).toBe(t.taskId);
+
+      // Orchestrator runs `hub await-reports` (infinite default timeout)
+      const reportsProc = Bun.spawn(
+        [process.execPath, "run", cliPath, "await-reports", "--tasks", t.taskId, "--cwd", repoDir, "--db", dbPath],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+
+      // Executor reports completion
+      await exec.callTool({
+        name: "report_result",
+        arguments: {
+          taskId: t.taskId,
+          name: reg.registered.name,
+          status: "completed",
+          summary: "Segmented settings done",
+          filesChanged: ["src/Settings.tsx"],
+          workspace: repoDir,
+        },
+      });
+
+      const reportsOut = JSON.parse(await new Response(reportsProc.stdout).text());
+      expect(await reportsProc.exited).toBe(0);
+      expect(reportsOut.status).toBe("done");
+      expect(reportsOut.reports[0].status).toBe("completed");
+
+      // Next `hub await` exits cleanly when orchestrator calls `finish_session`
+      const awaitDoneProc = Bun.spawn(
+        [process.execPath, "run", cliPath, "await", "--name", reg.registered.name, "--specialty", "ui", "--cwd", repoDir, "--db", dbPath],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      await Bun.sleep(150);
+      await orch.callTool({
+        name: "finish_session",
+        arguments: { summary: "All UI updates merged", workspace: repoDir },
+      });
+
+      const doneOut = JSON.parse(await new Response(awaitDoneProc.stdout).text());
+      expect(await awaitDoneProc.exited).toBe(0);
+      expect(doneOut.status).toBe("session_done");
+      expect(doneOut.summary).toBe("All UI updates merged");
+    } finally {
+      await Promise.all([orch.close(), exec.close()]);
+    }
+  });
+
+  test("bidirectional Q&A: exec asks orchestrator, await-reports wakes immediately, exec receives answer via await-answer", async () => {
+    const repoDir = makeTempDir("hub-qa-");
+    const dbPath = join(repoDir, "hub.db");
+    const cliPath = join(import.meta.dir, "..", "src", "cli.ts");
+
+    const orch = await connectClient("antigravity", repoDir, dbPath);
+    const exec = await connectClient("deepseek", repoDir, dbPath);
+
+    try {
+      const reg = parseToolJson(
+        await exec.callTool({
+          name: "become_executor",
+          arguments: { model: "deepseek-flash", specialty: "ui", workspace: repoDir },
+        }),
+      );
+      const t = parseToolJson(
+        await orch.callTool({
+          name: "assign_task",
+          arguments: {
+            assignee: reg.registered.name,
+            title: "Reorg tabs",
+            instructions: "Reorganize settings tabs",
+            workspace: repoDir,
+          },
+        }),
+      );
+
+      // Orch starts waiting for report
+      const orchWait1 = Bun.spawn(
+        [process.execPath, "run", cliPath, "await-reports", "--tasks", t.taskId, "--cwd", repoDir, "--db", dbPath],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+
+      // Exec claims task and asks a clarifying question instead of asking the user
+      await exec.callTool({
+        name: "wait_for_task",
+        arguments: { name: reg.registered.name, timeoutSeconds: 5, workspace: repoDir },
+      });
+
+      const asked = parseToolJson(
+        await exec.callTool({
+          name: "ask_orchestrator",
+          arguments: {
+            name: reg.registered.name,
+            taskId: t.taskId,
+            question: "Should Config be a top-level tab or nested under Settings?",
+            workspace: repoDir,
+          },
+        }),
+      );
+      expect(asked.awaitAnswerCommand).toContain("await-answer");
+
+      // Exec starts waiting for answer with zero timeout
+      const execWaitAnswer = Bun.spawn(
+        [process.execPath, "run", cliPath, "await-answer", "--question", asked.questionId, "--cwd", repoDir, "--db", dbPath],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+
+      // Orch wakes up immediately from await-reports with status: "question"
+      const orchQuestionEvent = JSON.parse(await new Response(orchWait1.stdout).text());
+      expect(await orchWait1.exited).toBe(0);
+      expect(orchQuestionEvent.status).toBe("question");
+      expect(orchQuestionEvent.openQuestions[0].questionId).toBe(asked.questionId);
+
+      // Orch answers the question and resumes awaiting reports
+      await orch.callTool({
+        name: "answer_question",
+        arguments: {
+          questionId: asked.questionId,
+          answer: "Promote Config to a top-level tab.",
+          answeredBy: "orch-neon",
+          workspace: repoDir,
+        },
+      });
+
+      const orchWait2 = Bun.spawn(
+        [process.execPath, "run", cliPath, "await-reports", "--tasks", t.taskId, "--cwd", repoDir, "--db", dbPath],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+
+      // Exec immediately receives the answer, finishes work, and reports completion
+      const answerOut = JSON.parse(await new Response(execWaitAnswer.stdout).text());
+      expect(await execWaitAnswer.exited).toBe(0);
+      expect(answerOut.status).toBe("answered");
+      expect(answerOut.answer).toBe("Promote Config to a top-level tab.");
+
+      await exec.callTool({
+        name: "report_result",
+        arguments: {
+          taskId: t.taskId,
+          name: reg.registered.name,
+          status: "completed",
+          summary: "Promoted Config to top-level tab",
+          workspace: repoDir,
+        },
+      });
+
+      // Orch receives final completion report
+      const finalOut = JSON.parse(await new Response(orchWait2.stdout).text());
+      expect(await orchWait2.exited).toBe(0);
+      expect(finalOut.status).toBe("done");
+      expect(finalOut.reports[0].status).toBe("completed");
+    } finally {
+      await Promise.all([orch.close(), exec.close()]);
+    }
+  });
+});

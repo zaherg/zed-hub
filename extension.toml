@@ -1,0 +1,18 @@
+id = "hub"
+name = "Hub (Orchestrator & Executors)"
+version = "0.1.0"
+schema_version = 1
+description = "Coordinate multiple Zed ACP agent threads (e.g. agy acp Gemini Neon + Gemini Hydrogen + DeepSeek-Flash) as /orch and /exec via a shared local MCP hub."
+authors = ["Zaher Ghaibeh <zaher@zaher.dev>"]
+repository = "https://github.com/zaherg/zed-hub"
+
+[context_servers.hub]
+name = "Hub"
+
+[slash_commands.orch]
+description = "Become the Hub Orchestrator using this thread's selected model"
+requires_argument = false
+
+[slash_commands.exec]
+description = "Become a Hub Executor using this thread's selected model"
+requires_argument = false

@@ -1,0 +1,9 @@
+{
+  // Optional override for the compiled hub CLI binary path.
+  // Leave empty to use the bundled server/dist/hub binary.
+  "binary_path": "",
+  // Bounded long-poll timeout (5-45 seconds, kept under Zed's 60s MCP tool timeout).
+  "poll_timeout_seconds": 25,
+  // Warn executors if they run on the main checkout instead of a Zed Git Worktree.
+  "require_worktree": false
+}
