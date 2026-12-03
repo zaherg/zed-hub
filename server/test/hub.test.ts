@@ -411,27 +411,73 @@ describe("end-to-end MCP orchestrator + 2 parallel executors", () => {
       expect(orchQuestionEvent.status).toBe("question");
       expect(orchQuestionEvent.openQuestions[0].questionId).toBe(asked.questionId);
 
-      // Orch answers the question and resumes awaiting reports
-      await orch.callTool({
-        name: "answer_question",
-        arguments: {
-          questionId: asked.questionId,
-          answer: "Promote Config to a top-level tab.",
-          answeredBy: "orch-neon",
-          workspace: repoDir,
-        },
-      });
+      // Orch answers the question (verifying awaitReportsCommand is returned) and resumes awaiting reports
+      const ans1 = parseToolJson(
+        await orch.callTool({
+          name: "answer_question",
+          arguments: {
+            questionId: asked.questionId,
+            answer: "Promote Config to a top-level tab.",
+            answeredBy: "orch-neon",
+            workspace: repoDir,
+          },
+        }),
+      );
+      expect(ans1.awaitReportsCommand).toContain("await-reports");
+      expect(ans1.awaitReportsCommand).toContain(t.taskId);
 
       const orchWait2 = Bun.spawn(
         [process.execPath, "run", cliPath, "await-reports", "--tasks", t.taskId, "--cwd", repoDir, "--db", dbPath],
         { stdout: "pipe", stderr: "pipe" },
       );
 
-      // Exec immediately receives the answer, finishes work, and reports completion
+      // Exec immediately receives the first answer and asks a second follow-up question on the same taskId
       const answerOut = JSON.parse(await new Response(execWaitAnswer.stdout).text());
       expect(await execWaitAnswer.exited).toBe(0);
       expect(answerOut.status).toBe("answered");
       expect(answerOut.answer).toBe("Promote Config to a top-level tab.");
+
+      const asked2 = parseToolJson(
+        await exec.callTool({
+          name: "ask_orchestrator",
+          arguments: {
+            name: reg.registered.name,
+            taskId: t.taskId,
+            question: "Should Config keep its own Save button or share Settings Save?",
+            context: "Option A: own Save button (recommended). Option B: global Save.",
+            workspace: repoDir,
+          },
+        }),
+      );
+      const execWaitAnswer2 = Bun.spawn(
+        [process.execPath, "run", cliPath, "await-answer", "--question", asked2.questionId, "--cwd", repoDir, "--db", dbPath],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+
+      // Orch wakes up immediately on the follow-up question, answers, and resumes waiting
+      const orchQuestion2 = JSON.parse(await new Response(orchWait2.stdout).text());
+      expect(await orchWait2.exited).toBe(0);
+      expect(orchQuestion2.status).toBe("question");
+      expect(orchQuestion2.openQuestions[0].questionId).toBe(asked2.questionId);
+
+      await orch.callTool({
+        name: "answer_question",
+        arguments: {
+          questionId: asked2.questionId,
+          answer: "Option A: own Save button.",
+          answeredBy: "orch-neon",
+          workspace: repoDir,
+        },
+      });
+      const orchWait3 = Bun.spawn(
+        [process.execPath, "run", cliPath, "await-reports", "--tasks", t.taskId, "--cwd", repoDir, "--db", dbPath],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+
+      const answer2Out = JSON.parse(await new Response(execWaitAnswer2.stdout).text());
+      expect(await execWaitAnswer2.exited).toBe(0);
+      expect(answer2Out.status).toBe("answered");
+      expect(answer2Out.answer).toBe("Option A: own Save button.");
 
       await exec.callTool({
         name: "report_result",
@@ -439,14 +485,14 @@ describe("end-to-end MCP orchestrator + 2 parallel executors", () => {
           taskId: t.taskId,
           name: reg.registered.name,
           status: "completed",
-          summary: "Promoted Config to top-level tab",
+          summary: "Promoted Config to top-level tab with its own Save button",
           workspace: repoDir,
         },
       });
 
       // Orch receives final completion report
-      const finalOut = JSON.parse(await new Response(orchWait2.stdout).text());
-      expect(await orchWait2.exited).toBe(0);
+      const finalOut = JSON.parse(await new Response(orchWait3.stdout).text());
+      expect(await orchWait3.exited).toBe(0);
       expect(finalOut.status).toBe("done");
       expect(finalOut.reports[0].status).toBe("completed");
     } finally {

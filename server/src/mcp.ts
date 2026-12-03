@@ -360,7 +360,11 @@ export function createHubMcpServer(opts: { cwd: string; dbPath?: string }) {
     {
       assignee: z.string().describe("Target executor name, specialty tag, or '*'"),
       title: z.string().describe("Short task summary"),
-      instructions: z.string().describe("Detailed, self-contained instructions for the executor"),
+      instructions: z
+        .string()
+        .describe(
+          "Self-contained brief: 1-2 sentence goal/why (no chat history), concrete requirements and non-goals, and exact verification commands to run",
+        ),
       files: z.array(z.string()).optional().describe("Optional list of target file paths"),
       assignedBy: z.string().optional().describe("Optional orchestrator name"),
       workspace: z.string().optional().describe("Optional absolute path to the project/repo root"),
@@ -485,7 +489,12 @@ export function createHubMcpServer(opts: { cwd: string; dbPath?: string }) {
       name: z.string().describe("Your executor name"),
       question: z.string().describe("Clear, concise question for the orchestrator"),
       taskId: z.string().optional().describe("Current task ID, if applicable"),
-      context: z.string().optional().describe("Optional file paths, options considered, or error snippets"),
+      context: z
+        .string()
+        .optional()
+        .describe(
+          "Relevant file paths, concrete options with your recommendation, or error snippets so the orchestrator can answer without re-reading files",
+        ),
       workspace: z.string().optional().describe("Optional absolute path to the project/repo root"),
     },
     withBoundary(async ({ name, question, taskId, context, workspace }) => {
@@ -556,10 +565,24 @@ export function createHubMcpServer(opts: { cwd: string; dbPath?: string }) {
         answeredBy: answeredBy ?? sessionAgentName ?? null,
       });
       if (!updated) return errorText(`Question not found: ${questionId}`);
+      const awaitReportsCommand = updated.task_id
+        ? formatHubCommand(
+            "await-reports",
+            ["--tasks", updated.task_id, "--cwd", git.worktreePath],
+            opts.dbPath,
+          )
+        : undefined;
       return jsonText({
         questionId: updated.id,
+        taskId: updated.task_id,
         askedBy: updated.asked_by,
         status: updated.status,
+        ...(awaitReportsCommand
+          ? {
+              awaitReportsCommand,
+              nextAction: `Run \`${awaitReportsCommand}\` (or pass all active task IDs) to keep waiting for executor completion.`,
+            }
+          : {}),
       });
     }),
   );
